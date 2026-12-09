@@ -1,0 +1,422 @@
+/**
+ * Core domain types, lifecycle state machine, and the single domain error class.
+ * This module is the bottom of the domain import graph and imports nothing.
+ */
+
+// ---------------------------------------------------------------------------
+// Case lifecycle
+// ---------------------------------------------------------------------------
+
+export type CaseStatus =
+  | 'INTAKE'
+  | 'GATHERING'
+  | 'REVIEWING'
+  | 'ON_HOLD'
+  | 'READY_FOR_RELEASE'
+  | 'RELEASED'
+  | 'CLOSED';
+
+export const CASE_STATUS_TRANSITIONS: Readonly<Record<CaseStatus, readonly CaseStatus[]>> = Object.freeze({
+  INTAKE: Object.freeze(['GATHERING', 'REVIEWING', 'ON_HOLD'] as const),
+  GATHERING: Object.freeze(['REVIEWING', 'ON_HOLD'] as const),
+  REVIEWING: Object.freeze(['ON_HOLD', 'READY_FOR_RELEASE'] as const),
+  ON_HOLD: Object.freeze(['REVIEWING'] as const),
+  READY_FOR_RELEASE: Object.freeze(['REVIEWING', 'RELEASED'] as const),
+  RELEASED: Object.freeze(['CLOSED'] as const),
+  CLOSED: Object.freeze([] as const)
+});
+
+export function canTransitionCaseStatus(from: CaseStatus, to: CaseStatus): boolean {
+  const allowed = CASE_STATUS_TRANSITIONS[from];
+  return allowed !== undefined && allowed.includes(to);
+}
+
+export function assertCaseTransition(from: CaseStatus, to: CaseStatus): void {
+  if (!canTransitionCaseStatus(from, to)) {
+    throw new DomainError('INVALID_CASE_TRANSITION', `Case cannot move from ${from} to ${to}`, { from, to });
+  }
+}
+
+export function isSealedStatus(status: CaseStatus): boolean {
+  return status === 'RELEASED' || status === 'CLOSED';
+}
+
+// ---------------------------------------------------------------------------
+// Exemption codes (the runtime list lives in exemptions.ts and is checked
+// against this union at compile time in both directions)
+// ---------------------------------------------------------------------------
+
+export type ExemptionCode =
+  | 'b(1)'
+  | 'b(2)'
+  | 'b(3)'
+  | 'b(4)'
+  | 'b(5)'
+  | 'b(6)'
+  | 'b(7)(A)'
+  | 'b(7)(C)'
+  | 'b(7)(E)'
+  | 'STATE-PII';
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE';
+
+export interface Paragraph {
+  /** Immutable paragraph anchor, e.g. P-01. */
+  id: string;
+  index: number;
+  text: string;
+  textHash: string;
+}
+
+export interface ResponsiveRecord {
+  recordId: string;
+  issueKey: string;
+  title: string;
+  custodianLabel?: string;
+  sourceType: SourceType;
+  sourceRef: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  importedAt: string;
+  importedBy: string;
+  /** UTF-8 byte length of the raw text as received. */
+  byteLength: number;
+  sourceHash: string;
+  paragraphs: Paragraph[];
+}
+
+export interface RecordSummary {
+  recordId: string;
+  title: string;
+  sourceType: SourceType;
+  sourceHash: string;
+  paragraphCount: number;
+}
+
+// ---------------------------------------------------------------------------
+// PII Radar
+// ---------------------------------------------------------------------------
+
+export type PiiType = 'SSN' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
+export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED';
+
+export interface PiiFinding {
+  id: string;
+  recordId: string;
+  paragraphId: string;
+  piiType: PiiType;
+  exactQuote: string;
+  startOffset: number;
+  endOffset: number;
+  suggestedExemptionCode: ExemptionCode;
+  status: PiiFindingStatus;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  dismissalNote?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Redactions
+// ---------------------------------------------------------------------------
+
+export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT';
+export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED';
+
+export interface RedactionItem {
+  id: string;
+  issueKey: string;
+  recordId: string;
+  paragraphId: string;
+  exactQuote: string;
+  startOffset: number;
+  endOffset: number;
+  exemptionCode: ExemptionCode;
+  rationale: string;
+  source: RedactionSource;
+  humanDecision: HumanDecision;
+  proposedBy: string;
+  proposedAt: string;
+  decidedBy?: string;
+  decidedAt?: string;
+  decisionNote?: string;
+  sourceFindingId?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Statutory clock inputs
+// ---------------------------------------------------------------------------
+
+export interface HoldInterval {
+  id: string;
+  startedOn: string;
+  resumedOn: string | null;
+  reason: string;
+  actorAccountId: string;
+}
+
+export interface StatutoryExtension {
+  id: string;
+  addedBusinessDays: number;
+  statutoryBasis: string;
+  grantedOn: string;
+  actorAccountId: string;
+}
+
+export interface NoResponsiveRecordsDetermination {
+  signed: boolean;
+  rationale: string;
+  officerAccountId: string;
+  signedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Case
+// ---------------------------------------------------------------------------
+
+export interface PrrCase {
+  issueKey: string;
+  requestTitle: string;
+  requesterLabel?: string;
+  status: CaseStatus;
+  revision: number;
+  /** IANA time zone of the agency, e.g. America/Chicago. */
+  timeZone: string;
+  receivedOn: string;
+  baseBusinessDays: number;
+  useFederalHolidays: boolean;
+  customHolidays: string[];
+  holds: HoldInterval[];
+  extensions: StatutoryExtension[];
+  records: RecordSummary[];
+  noResponsiveRecordsDetermination: NoResponsiveRecordsDetermination | null;
+  createdAt: string;
+  createdBy: string;
+  finalizedAt: string | null;
+  finalizedOn: string | null;
+  officerAccountId: string | null;
+  isDemo: boolean;
+  demoSeedId: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Precedents & conflicts
+// ---------------------------------------------------------------------------
+
+export type PrecedentDisposition = 'UPHELD_REDACTION' | 'RELEASED_UNREDACTED';
+
+export interface PrecedentEntry {
+  id: string;
+  fingerprint: string;
+  disposition: PrecedentDisposition;
+  caseKey: string;
+  releasedAt: string;
+  exemptionCode?: ExemptionCode;
+  rationale?: string;
+  wordCount: number;
+  /** Present only for RELEASED_UNREDACTED entries. */
+  normalizedText?: string;
+}
+
+export type ConflictType = 'WAIVER_WARNING' | 'CONSISTENCY_CONFLICT';
+
+export interface PrecedentConflict {
+  id: string;
+  type: ConflictType;
+  status: 'ACTIVE' | 'RESOLVED';
+  caseKey: string;
+  recordId: string;
+  paragraphId: string;
+  startOffset: number;
+  endOffset: number;
+  redactionId?: string;
+  precedentCaseKey: string;
+  precedentFingerprint: string;
+  precedentExemptionCode?: ExemptionCode;
+  detectedAt: string;
+  resolvedAt?: string;
+  acknowledged: boolean;
+  acknowledgmentNote?: string;
+  acknowledgedBy?: string;
+  acknowledgedAt?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Clock
+// ---------------------------------------------------------------------------
+
+export type ClockStatus = 'ON_TRACK' | 'DUE_SOON' | 'OVERDUE' | 'ON_HOLD' | 'COMPLETED';
+
+export interface ClockSnapshot {
+  asOfDate: string;
+  receivedOn: string;
+  baseBusinessDays: number;
+  extensionBusinessDays: number;
+  totalAllowedBusinessDays: number;
+  elapsedBusinessDays: number;
+  pausedBusinessDays: number;
+  remainingBusinessDays: number;
+  effectiveDueDate: string;
+  status: ClockStatus;
+}
+
+// ---------------------------------------------------------------------------
+// Closure gate
+// ---------------------------------------------------------------------------
+
+export type GateId =
+  | 'RECORDS_OR_DETERMINATION'
+  | 'PII_RADAR_RESOLVED'
+  | 'PROPOSALS_DECIDED'
+  | 'CONFLICTS_ACKNOWLEDGED'
+  | 'NO_ACTIVE_HOLD'
+  | 'RECEIPT_SEALED_AND_VALID';
+
+export interface GateCheckResult {
+  id: GateId;
+  passed: boolean;
+  reason: string;
+  blockingCount: number;
+}
+
+export interface ClosureGateEvaluation {
+  passed: boolean;
+  preReleasePassed: boolean;
+  gates: GateCheckResult[];
+  blockingSummary: string;
+}
+
+// ---------------------------------------------------------------------------
+// Receipt
+// ---------------------------------------------------------------------------
+
+export interface ReceiptRecordEntry {
+  recordId: string;
+  title: string;
+  sourceType: SourceType;
+  sourceHash: string;
+  paragraphCount: number;
+}
+
+export interface ReceiptUpheldRedactionEntry {
+  id: string;
+  recordId: string;
+  paragraphId: string;
+  exemptionCode: ExemptionCode;
+  startOffset: number;
+  endOffset: number;
+  /** HMAC-SHA-256 of the exact quote under the installation key; never the raw quote. */
+  quoteHash: string;
+  rationale: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+}
+
+export interface ReceiptConflictAcknowledgment {
+  conflictId: string;
+  type: ConflictType;
+  acknowledgedBy: string | null;
+  acknowledgedAt: string | null;
+  acknowledgmentNote: string | null;
+}
+
+export interface ReceiptPayload {
+  schemaVersion: 1;
+  hashAlgorithm: 'SHA-256';
+  quoteDigestAlgorithm: 'HMAC-SHA-256';
+  canonicalization: 'prr-canonical-json-v1';
+  issueKey: string;
+  requestTitle: string;
+  receivedOn: string;
+  finalizedAt: string;
+  officerAccountId: string;
+  statutoryClockSnapshot: ClockSnapshot;
+  records: ReceiptRecordEntry[];
+  upheldRedactions: ReceiptUpheldRedactionEntry[];
+  rejectedRedactionsCount: number;
+  conflictAcknowledgments: ReceiptConflictAcknowledgment[];
+  redactedOutputHash: string;
+}
+
+export interface ReleaseReceipt {
+  issueKey: string;
+  sha256: string;
+  canonicalJson: string;
+  payload: ReceiptPayload;
+  sealedAt: string;
+  deliveryChannel?: 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
+  deliveryRef?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates & storage shapes
+// ---------------------------------------------------------------------------
+
+export interface CaseBundle {
+  case: PrrCase;
+  records: ResponsiveRecord[];
+  findings: PiiFinding[];
+  redactions: RedactionItem[];
+  conflicts: PrecedentConflict[];
+  receipt: ReleaseReceipt | null;
+}
+
+/** Stored value shape for per-record findings/redactions and per-case conflicts. */
+export interface VersionedList<T> {
+  revision: number;
+  items: T[];
+}
+
+export interface DemoIndex {
+  seededAt: string;
+  entries: Array<{ demoSeedId: string; issueKey: string }>;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+export type DomainErrorCode =
+  | 'INVALID_CASE_TRANSITION'
+  | 'INVALID_DATE'
+  | 'INVALID_CLOCK_CONFIG'
+  | 'INVALID_HOLD'
+  | 'INVALID_EXTENSION'
+  | 'INVALID_EXEMPTION_CODE'
+  | 'RATIONALE_TOO_SHORT'
+  | 'ACK_NOTE_TOO_SHORT'
+  | 'CANONICAL_JSON_UNSUPPORTED_VALUE'
+  | 'INVALID_KVS_KEY'
+  | 'INVALID_KVS_VALUE'
+  | 'KVS_VALUE_TOO_LARGE'
+  | 'KVS_KEY_ALREADY_EXISTS'
+  | 'KVS_BATCH_PARTIAL_FAILURE'
+  | 'KVS_PAGINATION_LIMIT_EXCEEDED'
+  | 'KVS_REVISION_CONFLICT'
+  | 'RECORD_EXCEEDS_100KB_LIMIT'
+  | 'EMPTY_RECORD'
+  | 'RATIONALE_CONTAINS_QUOTE'
+  | 'INVALID_TIME_ZONE'
+  | 'INVALID_HASH_KEY'
+  | 'INVALID_ARGUMENT';
+
+export class DomainError extends Error {
+  readonly code: DomainErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: DomainErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'DomainError';
+    this.code = code;
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
+
+export function isDomainError(err: unknown, code?: DomainErrorCode): err is DomainError {
+  return err instanceof DomainError && (code === undefined || err.code === code);
+}

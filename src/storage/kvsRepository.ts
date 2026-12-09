@@ -1,0 +1,604 @@
+/**
+ * Stateless @forge/kvs repository. Every function reads and writes authoritative
+ * state per call; nothing is cached at module level.
+ */
+import { randomBytes } from 'node:crypto';
+import { kvs, WhereConditions } from '@forge/kvs';
+import type {
+  CaseBundle,
+  DemoIndex,
+  PiiFinding,
+  PrecedentConflict,
+  PrecedentEntry,
+  PrrCase,
+  RedactionItem,
+  ReleaseReceipt,
+  ResponsiveRecord,
+  VersionedList
+} from '../domain/types';
+import { DomainError } from '../domain/types';
+import { assertHashKey } from '../domain/normalizer';
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+export const KVS_MAX_VALUE_BYTES = 245_760;
+export const KVS_MAX_KEY_LENGTH = 500;
+export const KVS_BATCH_LIMIT = 25;
+export const KVS_QUERY_PAGE_LIMIT = 100;
+export const DEFAULT_MAX_PAGES = 100;
+
+const FORGE_KEY_PATTERN = /^(?!\s+$)[a-zA-Z0-9:._\s#-]+$/;
+const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]+-\d+$/;
+const ID_SEGMENT_PATTERN = /^[a-z0-9-]{1,128}$/;
+const FINGERPRINT_PATTERN = /^[0-9a-f]{32}$/;
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+export function assertValidKey(key: string): void {
+  if (typeof key !== 'string' || key.length === 0 || key.length > KVS_MAX_KEY_LENGTH || !FORGE_KEY_PATTERN.test(key)) {
+    throw new DomainError('INVALID_KVS_KEY', 'Storage key is not valid', { keyLength: typeof key === 'string' ? key.length : null });
+  }
+}
+
+export function assertValidIssueKey(issueKey: string): void {
+  if (typeof issueKey !== 'string' || !ISSUE_KEY_PATTERN.test(issueKey)) {
+    throw new DomainError('INVALID_KVS_KEY', 'Issue key is not valid', { issueKey: String(issueKey).slice(0, 64) });
+  }
+}
+
+function assertIdSegment(id: string, label: string): void {
+  if (typeof id !== 'string' || !ID_SEGMENT_PATTERN.test(id)) {
+    throw new DomainError('INVALID_KVS_KEY', `${label} is not a valid key segment`);
+  }
+}
+
+function assertFingerprint(fp: string): void {
+  if (typeof fp !== 'string' || !FINGERPRINT_PATTERN.test(fp)) {
+    throw new DomainError('INVALID_KVS_KEY', 'Fingerprint is not a valid key segment');
+  }
+}
+
+function checked(key: string): string {
+  assertValidKey(key);
+  return key;
+}
+
+export const prrKeys = Object.freeze({
+  case: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return checked(`prr:case:${issueKey}`);
+  },
+  record: (issueKey: string, recordId: string): string => {
+    assertValidIssueKey(issueKey);
+    assertIdSegment(recordId, 'recordId');
+    return checked(`prr:record:${issueKey}:${recordId}`);
+  },
+  findings: (issueKey: string, recordId: string): string => {
+    assertValidIssueKey(issueKey);
+    assertIdSegment(recordId, 'recordId');
+    return checked(`prr:findings:${issueKey}:${recordId}`);
+  },
+  redactions: (issueKey: string, recordId: string): string => {
+    assertValidIssueKey(issueKey);
+    assertIdSegment(recordId, 'recordId');
+    return checked(`prr:redactions:${issueKey}:${recordId}`);
+  },
+  conflicts: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return checked(`prr:conflicts:${issueKey}`);
+  },
+  precedent: (fingerprint: string): string => {
+    assertFingerprint(fingerprint);
+    return checked(`prr:precedent:${fingerprint}`);
+  },
+  receipt: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return checked(`prr:receipt:${issueKey}`);
+  },
+  demoIndex: (): string => 'prr:demo:index',
+  /** Secret Store key (kvs.getSecret / kvs.setSecret only). */
+  hashKeySecret: (): string => 'prr:secret:hash-key',
+  casePrefix: (): string => 'prr:case:',
+  recordPrefix: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return `prr:record:${issueKey}:`;
+  },
+  findingsPrefix: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return `prr:findings:${issueKey}:`;
+  },
+  redactionsPrefix: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return `prr:redactions:${issueKey}:`;
+  },
+  precedentPrefix: (): string => 'prr:precedent:'
+});
+
+// ---------------------------------------------------------------------------
+// Value guards
+// ---------------------------------------------------------------------------
+
+export function assertValueSize(value: unknown): number {
+  if (value === null || value === undefined) {
+    throw new DomainError('INVALID_KVS_VALUE', 'null or undefined cannot be stored');
+  }
+  const serialized = JSON.stringify(value);
+  if (typeof serialized !== 'string') {
+    throw new DomainError('INVALID_KVS_VALUE', 'Value is not JSON-serializable');
+  }
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  if (bytes > KVS_MAX_VALUE_BYTES) {
+    throw new DomainError('KVS_VALUE_TOO_LARGE', `Value of ${bytes} bytes exceeds ${KVS_MAX_VALUE_BYTES}`, {
+      actualBytes: bytes,
+      maxBytes: KVS_MAX_VALUE_BYTES
+    });
+  }
+  return bytes;
+}
+
+// ---------------------------------------------------------------------------
+// Query & batch helpers
+// ---------------------------------------------------------------------------
+
+export interface KeyValue<T> {
+  key: string;
+  value: T;
+}
+
+/** Pages with limit(100) until nextCursor is absent. Exceeding maxPages throws (never truncates). */
+export async function queryAllByPrefix<T>(prefix: string, options: { maxPages?: number } = {}): Promise<Array<KeyValue<T>>> {
+  assertValidKey(prefix);
+  const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
+  const out: Array<KeyValue<T>> = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  for (;;) {
+    if (pages >= maxPages) {
+      throw new DomainError('KVS_PAGINATION_LIMIT_EXCEEDED', `Prefix scan exceeded ${maxPages} pages`, { prefix, maxPages });
+    }
+    let query = kvs.query().where('key', WhereConditions.beginsWith(prefix)).limit(KVS_QUERY_PAGE_LIMIT);
+    if (cursor !== undefined) query = query.cursor(cursor);
+    const page = await query.getMany<T>();
+    pages += 1;
+    for (const r of page.results) out.push({ key: r.key, value: r.value });
+    if (page.nextCursor === undefined || page.nextCursor === '') break;
+    cursor = page.nextCursor;
+  }
+  return out;
+}
+
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+function partialFailure(failedKeys: ReadonlyArray<{ key: string; error?: { code?: string } }>): DomainError {
+  return new DomainError('KVS_BATCH_PARTIAL_FAILURE', `${failedKeys.length} batch operations failed`, {
+    failedKeys: failedKeys.map((f) => ({ key: f.key, code: f.error?.code ?? 'UNKNOWN' }))
+  });
+}
+
+/** Absent keys are omitted from the result map (reported as missing or as a NOT_FOUND failure). */
+export async function batchGetAll<T>(keys: readonly string[]): Promise<Map<string, T>> {
+  const unique = [...new Set(keys)];
+  unique.forEach(assertValidKey);
+  const out = new Map<string, T>();
+  for (const part of chunk(unique, KVS_BATCH_LIMIT)) {
+    if (part.length === 0) continue;
+    const res = await kvs.batchGet<T>(part.map((key) => ({ key })));
+    const realFailures = res.failedKeys.filter((f) => f.error?.code !== 'NOT_FOUND');
+    if (realFailures.length > 0) throw partialFailure(realFailures);
+    for (const s of res.successfulKeys) {
+      if (s.value !== undefined && s.value !== null) out.set(s.key, s.value);
+    }
+  }
+  return out;
+}
+
+/** Later items win for duplicate keys. Every value is size-checked before any write. */
+export async function batchSetAll<T>(items: ReadonlyArray<KeyValue<T>>): Promise<void> {
+  const byKey = new Map<string, T>();
+  for (const it of items) {
+    assertValidKey(it.key);
+    assertValueSize(it.value);
+    byKey.set(it.key, it.value);
+  }
+  const unique = [...byKey.entries()].map(([key, value]) => ({ key, value }));
+  for (const part of chunk(unique, KVS_BATCH_LIMIT)) {
+    if (part.length === 0) continue;
+    const res = await kvs.batchSet(part);
+    if (res.failedKeys.length > 0) throw partialFailure(res.failedKeys);
+  }
+}
+
+/** Deleting an absent key is a no-op: a NOT_FOUND failure counts as already deleted. */
+export async function batchDeleteAll(keys: readonly string[]): Promise<void> {
+  const unique = [...new Set(keys)];
+  unique.forEach(assertValidKey);
+  for (const part of chunk(unique, KVS_BATCH_LIMIT)) {
+    if (part.length === 0) continue;
+    const res = await kvs.batchDelete(part.map((key) => ({ key })));
+    const realFailures = res.failedKeys.filter((f) => f.error?.code !== 'NOT_FOUND');
+    if (realFailures.length > 0) throw partialFailure(realFailures);
+  }
+}
+
+/**
+ * Write-once set. The vendor error code for a FAIL_IF_EXISTS collision is not
+ * documented, so on any throw the key is re-read with a strongly consistent get;
+ * if it exists the domain error is raised, otherwise the original error propagates.
+ */
+async function setOnce(key: string, value: unknown, collisionCode: 'KVS_KEY_ALREADY_EXISTS' | 'KVS_REVISION_CONFLICT'): Promise<void> {
+  assertValidKey(key);
+  assertValueSize(value);
+  try {
+    await kvs.set(key, value, { keyPolicy: 'FAIL_IF_EXISTS' });
+  } catch (err) {
+    const existing = await kvs.get<unknown>(key);
+    if (existing !== undefined) {
+      throw new DomainError(collisionCode, 'Storage key already exists', { key });
+    }
+    throw err;
+  }
+}
+
+async function setChecked(key: string, value: unknown): Promise<void> {
+  assertValidKey(key);
+  assertValueSize(value);
+  await kvs.set(key, value);
+}
+
+// ---------------------------------------------------------------------------
+// Installation hash key (Secret Store only)
+// ---------------------------------------------------------------------------
+
+export async function getOrCreateHashKey(): Promise<string> {
+  const secretKey = prrKeys.hashKeySecret();
+  const existing = await kvs.getSecret<string>(secretKey);
+  if (existing !== undefined) {
+    assertHashKey(existing);
+    return existing;
+  }
+  const generated = randomBytes(32).toString('hex');
+  try {
+    await kvs.setSecret(secretKey, generated, { keyPolicy: 'FAIL_IF_EXISTS' });
+    return generated;
+  } catch (err) {
+    const winner = await kvs.getSecret<string>(secretKey);
+    if (winner === undefined) throw err;
+    assertHashKey(winner);
+    return winner;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+/**
+ * expectedRevision null creates the case (revision 1, write-once). Otherwise
+ * the stored revision is read with a strongly consistent get and must match;
+ * the write stores revision + 1. Plain-KVS transactions offer no conditional
+ * check, so a narrow lost-update window remains between the read and the write.
+ */
+export async function putCase(caseRecord: PrrCase, expectedRevision: number | null): Promise<PrrCase> {
+  const key = prrKeys.case(caseRecord.issueKey);
+  if (expectedRevision === null) {
+    const created: PrrCase = { ...caseRecord, revision: 1 };
+    await setOnce(key, created, 'KVS_KEY_ALREADY_EXISTS');
+    return created;
+  }
+  const current = await kvs.get<PrrCase>(key);
+  if (current === undefined || current.revision !== expectedRevision) {
+    throw new DomainError('KVS_REVISION_CONFLICT', 'Case changed since it was loaded', {
+      issueKey: caseRecord.issueKey,
+      expectedRevision,
+      actualRevision: current?.revision ?? null
+    });
+  }
+  const next: PrrCase = { ...caseRecord, revision: expectedRevision + 1 };
+  await setChecked(key, next);
+  return next;
+}
+
+export async function getCase(issueKey: string): Promise<PrrCase | null> {
+  return (await kvs.get<PrrCase>(prrKeys.case(issueKey))) ?? null;
+}
+
+export async function listCases(options: { maxPages?: number } = {}): Promise<PrrCase[]> {
+  return (await queryAllByPrefix<PrrCase>(prrKeys.casePrefix(), options)).map((r) => r.value);
+}
+
+// ---------------------------------------------------------------------------
+// Versioned lists (findings, redactions, conflicts)
+// ---------------------------------------------------------------------------
+
+function emptyList<T>(): VersionedList<T> {
+  return { revision: 0, items: [] };
+}
+
+async function getList<T>(key: string): Promise<VersionedList<T>> {
+  const v = await kvs.get<VersionedList<T>>(key);
+  return v ?? emptyList<T>();
+}
+
+/** expectedRevision 0 means the key must be absent; the first write stores revision 1. */
+async function putList<T>(key: string, items: readonly T[], expectedRevision: number): Promise<VersionedList<T>> {
+  if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+    throw new DomainError('INVALID_ARGUMENT', 'expectedRevision must be a non-negative integer');
+  }
+  const next: VersionedList<T> = { revision: expectedRevision + 1, items: [...items] };
+  assertValueSize(next);
+  const current = await kvs.get<VersionedList<T>>(key);
+  const actual = current?.revision ?? 0;
+  if (actual !== expectedRevision) {
+    throw new DomainError('KVS_REVISION_CONFLICT', 'List changed since it was loaded', { key, expectedRevision, actualRevision: actual });
+  }
+  if (expectedRevision === 0) {
+    await setOnce(key, next, 'KVS_REVISION_CONFLICT');
+  } else {
+    await setChecked(key, next);
+  }
+  return next;
+}
+
+export async function getFindings(issueKey: string, recordId: string): Promise<VersionedList<PiiFinding>> {
+  return getList<PiiFinding>(prrKeys.findings(issueKey, recordId));
+}
+
+export async function putFindings(
+  issueKey: string,
+  recordId: string,
+  items: readonly PiiFinding[],
+  expectedRevision: number
+): Promise<VersionedList<PiiFinding>> {
+  return putList(prrKeys.findings(issueKey, recordId), items, expectedRevision);
+}
+
+export async function getRedactions(issueKey: string, recordId: string): Promise<VersionedList<RedactionItem>> {
+  return getList<RedactionItem>(prrKeys.redactions(issueKey, recordId));
+}
+
+export async function putRedactions(
+  issueKey: string,
+  recordId: string,
+  items: readonly RedactionItem[],
+  expectedRevision: number
+): Promise<VersionedList<RedactionItem>> {
+  return putList(prrKeys.redactions(issueKey, recordId), items, expectedRevision);
+}
+
+export async function getConflicts(issueKey: string): Promise<VersionedList<PrecedentConflict>> {
+  return getList<PrecedentConflict>(prrKeys.conflicts(issueKey));
+}
+
+export async function putConflicts(
+  issueKey: string,
+  items: readonly PrecedentConflict[],
+  expectedRevision: number
+): Promise<VersionedList<PrecedentConflict>> {
+  return putList(prrKeys.conflicts(issueKey), items, expectedRevision);
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+export async function putRecordOnce(record: ResponsiveRecord): Promise<void> {
+  await setOnce(prrKeys.record(record.issueKey, record.recordId), record, 'KVS_KEY_ALREADY_EXISTS');
+}
+
+export async function getRecord(issueKey: string, recordId: string): Promise<ResponsiveRecord | null> {
+  return (await kvs.get<ResponsiveRecord>(prrKeys.record(issueKey, recordId))) ?? null;
+}
+
+export async function listRecords(issueKey: string, options: { maxPages?: number } = {}): Promise<ResponsiveRecord[]> {
+  return (await queryAllByPrefix<ResponsiveRecord>(prrKeys.recordPrefix(issueKey), options)).map((r) => r.value);
+}
+
+// ---------------------------------------------------------------------------
+// Receipt & atomic seal
+// ---------------------------------------------------------------------------
+
+export async function putReceiptOnce(receipt: ReleaseReceipt): Promise<void> {
+  await setOnce(prrKeys.receipt(receipt.issueKey), receipt, 'KVS_KEY_ALREADY_EXISTS');
+}
+
+export async function getReceipt(issueKey: string): Promise<ReleaseReceipt | null> {
+  return (await kvs.get<ReleaseReceipt>(prrKeys.receipt(issueKey))) ?? null;
+}
+
+/**
+ * Writes the sealed case and its receipt in one all-or-nothing transaction,
+ * after confirming (strongly consistent) that no receipt exists and the case
+ * revision is unchanged.
+ */
+export async function commitSeal(input: {
+  caseRecord: PrrCase;
+  expectedCaseRevision: number;
+  receipt: ReleaseReceipt;
+}): Promise<PrrCase> {
+  const { caseRecord, expectedCaseRevision, receipt } = input;
+  if (receipt.issueKey !== caseRecord.issueKey) {
+    throw new DomainError('INVALID_ARGUMENT', 'Receipt issue key does not match the case');
+  }
+  const caseKey = prrKeys.case(caseRecord.issueKey);
+  const receiptKey = prrKeys.receipt(receipt.issueKey);
+  const sealedCase: PrrCase = { ...caseRecord, revision: expectedCaseRevision + 1 };
+  assertValueSize(sealedCase);
+  assertValueSize(receipt);
+
+  if ((await kvs.get<ReleaseReceipt>(receiptKey)) !== undefined) {
+    throw new DomainError('KVS_KEY_ALREADY_EXISTS', 'A receipt is already sealed for this case', { key: receiptKey });
+  }
+  const current = await kvs.get<PrrCase>(caseKey);
+  if (current === undefined || current.revision !== expectedCaseRevision) {
+    throw new DomainError('KVS_REVISION_CONFLICT', 'Case changed since it was loaded', {
+      issueKey: caseRecord.issueKey,
+      expectedRevision: expectedCaseRevision,
+      actualRevision: current?.revision ?? null
+    });
+  }
+  await kvs.transact().set(caseKey, sealedCase).set(receiptKey, receipt).execute();
+  return sealedCase;
+}
+
+// ---------------------------------------------------------------------------
+// Precedents
+// ---------------------------------------------------------------------------
+
+function mergeEntries(existing: readonly PrecedentEntry[], incoming: readonly PrecedentEntry[]): PrecedentEntry[] {
+  const byId = new Map<string, PrecedentEntry>();
+  for (const e of existing) byId.set(e.id, e);
+  for (const e of incoming) if (!byId.has(e.id)) byId.set(e.id, e);
+  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+export async function getPrecedentsByFingerprints(fingerprints: readonly string[]): Promise<PrecedentEntry[]> {
+  const found = await batchGetAll<PrecedentEntry[]>(fingerprints.map((fp) => prrKeys.precedent(fp)));
+  return [...found.values()].flat();
+}
+
+/** Groups by fingerprint and merges with stored entries, deduplicating by id (idempotent). */
+export async function appendPrecedents(entries: readonly PrecedentEntry[]): Promise<void> {
+  const grouped = new Map<string, PrecedentEntry[]>();
+  for (const e of entries) {
+    const key = prrKeys.precedent(e.fingerprint);
+    const list = grouped.get(key);
+    if (list === undefined) grouped.set(key, [e]);
+    else list.push(e);
+  }
+  if (grouped.size === 0) return;
+  const existing = await batchGetAll<PrecedentEntry[]>([...grouped.keys()]);
+  const writes: Array<KeyValue<PrecedentEntry[]>> = [];
+  for (const [key, incoming] of grouped) {
+    writes.push({ key, value: mergeEntries(existing.get(key) ?? [], incoming) });
+  }
+  await batchSetAll(writes);
+}
+
+export async function listAllPrecedents(options: { maxPages?: number } = {}): Promise<PrecedentEntry[]> {
+  return (await queryAllByPrefix<PrecedentEntry[]>(prrKeys.precedentPrefix(), options)).flatMap((r) => r.value);
+}
+
+/** Rewrites each fingerprint list without this case's entries; emptied keys are deleted, never stored empty. */
+export async function removePrecedentsForCase(
+  caseKey: string,
+  options: { maxPages?: number } = {}
+): Promise<{ rewrittenKeys: number; deletedKeys: number; removedEntries: number }> {
+  const all = await queryAllByPrefix<PrecedentEntry[]>(prrKeys.precedentPrefix(), options);
+  const rewrites: Array<KeyValue<PrecedentEntry[]>> = [];
+  const deletes: string[] = [];
+  let removedEntries = 0;
+  for (const { key, value } of all) {
+    const kept = value.filter((e) => e.caseKey !== caseKey);
+    if (kept.length === value.length) continue;
+    removedEntries += value.length - kept.length;
+    if (kept.length === 0) deletes.push(key);
+    else rewrites.push({ key, value: kept });
+  }
+  await batchSetAll(rewrites);
+  await batchDeleteAll(deletes);
+  return { rewrittenKeys: rewrites.length, deletedKeys: deletes.length, removedEntries };
+}
+
+// ---------------------------------------------------------------------------
+// Demo index
+// ---------------------------------------------------------------------------
+
+export async function getDemoIndex(): Promise<DemoIndex | null> {
+  return (await kvs.get<DemoIndex>(prrKeys.demoIndex())) ?? null;
+}
+
+export async function putDemoIndex(index: DemoIndex): Promise<void> {
+  await setChecked(prrKeys.demoIndex(), index);
+}
+
+export async function deleteDemoIndex(): Promise<void> {
+  await kvs.delete(prrKeys.demoIndex());
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------
+
+export interface BundleRevisions {
+  case: number;
+  findings: Record<string, number>;
+  redactions: Record<string, number>;
+  conflicts: number;
+}
+
+function compareRecordIds(a: ResponsiveRecord, b: ResponsiveRecord): number {
+  return a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0;
+}
+
+/**
+ * Loads the full case aggregate plus the revisions callers must pass back as
+ * expectedRevision. Records come from the prefix scan, supplemented by a
+ * strongly consistent batch read of any record summarized on the case but not
+ * yet visible to the eventually consistent query.
+ */
+export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBundle; revisions: BundleRevisions } | null> {
+  const caseRecord = await kvs.get<PrrCase>(prrKeys.case(issueKey));
+  if (caseRecord === undefined) return null;
+  const receipt = (await kvs.get<ReleaseReceipt>(prrKeys.receipt(issueKey))) ?? null;
+
+  const records = new Map<string, ResponsiveRecord>();
+  for (const r of await listRecords(issueKey)) records.set(r.recordId, r);
+  const missing = caseRecord.records.map((s) => s.recordId).filter((id) => !records.has(id));
+  if (missing.length > 0) {
+    const fetched = await batchGetAll<ResponsiveRecord>(missing.map((id) => prrKeys.record(issueKey, id)));
+    for (const r of fetched.values()) records.set(r.recordId, r);
+  }
+  const sortedRecords = [...records.values()].sort(compareRecordIds);
+  const recordIds = sortedRecords.map((r) => r.recordId);
+
+  const findingLists = await batchGetAll<VersionedList<PiiFinding>>(recordIds.map((id) => prrKeys.findings(issueKey, id)));
+  const redactionLists = await batchGetAll<VersionedList<RedactionItem>>(recordIds.map((id) => prrKeys.redactions(issueKey, id)));
+  const conflicts = await getConflicts(issueKey);
+
+  const findings: PiiFinding[] = [];
+  const redactions: RedactionItem[] = [];
+  const revisions: BundleRevisions = { case: caseRecord.revision, findings: {}, redactions: {}, conflicts: conflicts.revision };
+  for (const id of recordIds) {
+    const f = findingLists.get(prrKeys.findings(issueKey, id)) ?? emptyList<PiiFinding>();
+    const r = redactionLists.get(prrKeys.redactions(issueKey, id)) ?? emptyList<RedactionItem>();
+    findings.push(...f.items);
+    redactions.push(...r.items);
+    revisions.findings[id] = f.revision;
+    revisions.redactions[id] = r.revision;
+  }
+
+  return {
+    bundle: { case: caseRecord, records: sortedRecords, findings, redactions, conflicts: conflicts.items, receipt },
+    revisions
+  };
+}
+
+/**
+ * Deletes every record/findings/redactions key for the case, then the conflict
+ * ledger, the receipt, and finally the case. Precedent removal is a separate call.
+ */
+export async function deleteCaseCascade(issueKey: string, options: { maxPages?: number } = {}): Promise<{ deletedKeys: number }> {
+  const caseRecord = await kvs.get<PrrCase>(prrKeys.case(issueKey));
+  const keys = new Set<string>();
+  for (const prefix of [prrKeys.recordPrefix(issueKey), prrKeys.findingsPrefix(issueKey), prrKeys.redactionsPrefix(issueKey)]) {
+    for (const r of await queryAllByPrefix<unknown>(prefix, options)) keys.add(r.key);
+  }
+  for (const s of caseRecord?.records ?? []) {
+    keys.add(prrKeys.record(issueKey, s.recordId));
+    keys.add(prrKeys.findings(issueKey, s.recordId));
+    keys.add(prrKeys.redactions(issueKey, s.recordId));
+  }
+  await batchDeleteAll([...keys]);
+  await kvs.delete(prrKeys.conflicts(issueKey));
+  await kvs.delete(prrKeys.receipt(issueKey));
+  await kvs.delete(prrKeys.case(issueKey));
+  return { deletedKeys: keys.size + 3 };
+}
