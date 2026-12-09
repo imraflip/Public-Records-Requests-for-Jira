@@ -1,0 +1,24 @@
+# Node artifact files
+node_modules/
+dist/
+static/workbench/dist/
+coverage/
+
+# Test reports
+TEST*.xml
+test-results/
+playwright-report/
+blob-report/
+
+# Log files
+*.log
+
+# JetBrains IDE
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Forge local state
+/.forge/

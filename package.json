@@ -1,0 +1,30 @@
+{
+  "name": "public-records-requests-for-jira",
+  "version": "0.1.0",
+  "description": "Zero-egress public records disclosure, redaction, and statutory compliance workbench for Jira",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && npm --prefix static/workbench run typecheck",
+    "build:ui": "npm --prefix static/workbench run build",
+    "build": "npm run build:ui",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "lint:forge": "forge lint"
+  },
+  "dependencies": {
+    "@forge/api": "^6.0.0",
+    "@forge/kvs": "^1.0.0",
+    "@forge/resolver": "^2.0.2"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}

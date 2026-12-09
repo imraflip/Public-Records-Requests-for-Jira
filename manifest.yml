@@ -1,0 +1,26 @@
+modules:
+  jira:projectPage:
+    - key: prr-workbench-project-page
+      resource: main
+      resolver:
+        function: resolver
+      title: Public Records Requests
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: main
+    path: static/workbench/dist
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/a0d3e630-3b48-4865-97a6-e66be966ba42
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
+permissions:
+  scopes: []
