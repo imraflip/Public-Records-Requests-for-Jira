@@ -115,10 +115,32 @@ describe('projectRedactedRecord', () => {
     expect(projected.paragraphs.every((p) => p.segments.every((s) => s.kind === 'TEXT'))).toBe(true);
   });
 
-  it('ignores upheld items for another record', () => {
-    const other = makeRecord('rec-bbbbbbbbbbbbbbbb', 'Other 412-55-8192');
-    const projected = projectRedactedRecord(rec, [redaction(other, 'P-01', '412-55-8192', 'UPHELD')]);
-    expect(projected.paragraphs[0]?.text).toContain('412-55-8192');
+  describe('case-wide leak closure', () => {
+    const other = makeRecord('rec-bbbbbbbbbbbbbbbb', 'Other 412-55-8192\n\nVendor unit price $48.10 per ton was negotiated.');
+
+    it('redacts an upheld quote declared in record A at every occurrence in record B', () => {
+      const items = [redaction(other, 'P-01', '412-55-8192', 'UPHELD')];
+      const projected = projectRedactedRecord(rec, items);
+      expect(projected.paragraphs[0]?.text).toBe('Inspector SSN [REDACTED - b(6)] and again [REDACTED - b(6)] in the same paragraph.');
+      expect(projected.paragraphs[2]?.text).toBe('Cross reference: [REDACTED - b(6)] appears here too.');
+      expect(JSON.stringify(projected)).not.toContain('412-55-8192');
+      expect(computeRedactedOutputText([rec, other], items)).not.toContain('412-55-8192');
+    });
+
+    it('keeps the declared span in its own record only', () => {
+      // Declared offsets 0..6 in record A's P-02 ("Vendor") with a quote that does not occur in B.
+      const declaredOnly = { ...redaction(other, 'P-02', 'Vendor', 'UPHELD', 'b(4)'), exactQuote: 'absent quote text' };
+      const inOwn = projectRedactedRecord(other, [declaredOnly]);
+      expect(inOwn.paragraphs[1]?.text).toBe('[REDACTED - b(4)] unit price $48.10 per ton was negotiated.');
+      const inOther = projectRedactedRecord(rec, [declaredOnly]);
+      expect(inOther.paragraphs[1]?.text).toBe('Vendor unit price $48.10 per ton was negotiated.');
+    });
+
+    it('ignores PENDING and REJECTED items declared in another record', () => {
+      const items = [redaction(other, 'P-01', '412-55-8192', 'PENDING'), redaction(other, 'P-02', '$48.10', 'REJECTED', 'b(4)')];
+      const projected = projectRedactedRecord(rec, items);
+      expect(projected.paragraphs.map((p) => p.text)).toEqual(rec.paragraphs.map((p) => p.text));
+    });
   });
 
   it('applies leak closure to every occurrence in every paragraph, with negative leakage assertions', () => {

@@ -77,12 +77,14 @@ function mergeSpans(raw: RawSpan[]): RedactedSpan[] {
 }
 
 /**
- * Merged UPHELD spans per paragraph id for one record. Each upheld item covers
- * its declared offsets and every verbatim occurrence of its quote in every
- * paragraph of the same record (leak closure). Overlapping or adjacent spans merge.
+ * Merged UPHELD spans per paragraph id for one record. An upheld item declared
+ * on this record covers its declared offsets. Every upheld item in the list,
+ * whatever record it was declared on, also covers each verbatim occurrence of
+ * its quote in every paragraph of this record (case-wide leak closure).
+ * Overlapping or adjacent spans merge.
  */
 export function computeUpheldSpans(record: ResponsiveRecord, redactions: readonly RedactionItem[]): Map<string, RedactedSpan[]> {
-  const upheld = redactions.filter((r) => r.humanDecision === 'UPHELD' && r.recordId === record.recordId);
+  const upheld = redactions.filter((r) => r.humanDecision === 'UPHELD');
   const rawByParagraph = new Map<string, RawSpan[]>();
   const add = (paragraphId: string, span: RawSpan): void => {
     const list = rawByParagraph.get(paragraphId);
@@ -91,7 +93,7 @@ export function computeUpheldSpans(record: ResponsiveRecord, redactions: readonl
   };
 
   for (const item of upheld) {
-    const declared = record.paragraphs.find((p) => p.id === item.paragraphId);
+    const declared = item.recordId === record.recordId ? record.paragraphs.find((p) => p.id === item.paragraphId) : undefined;
     if (
       declared !== undefined &&
       Number.isInteger(item.startOffset) &&

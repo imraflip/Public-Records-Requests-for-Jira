@@ -23,4 +23,10 @@ app:
     confluence:
       required: false
 permissions:
-  scopes: []
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:page:confluence
+    - read:space:confluence

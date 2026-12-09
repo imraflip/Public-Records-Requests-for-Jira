@@ -1,0 +1,436 @@
+/**
+ * Shared in-memory fakes for @forge/kvs and @forge/api, plus a small stateful
+ * Jira/Confluence site. One instance per test file (module singleton). Wire with:
+ *
+ *   vi.mock('@forge/kvs', async () => (await import('./support/fakeForge')).kvsModule);
+ *   vi.mock('@forge/api', async () => (await import('./support/fakeForge')).apiModule);
+ */
+import { route } from '@forge/api/out/safeUrl';
+
+// ---------------------------------------------------------------------------
+// Fixed instant (no calendar literal): UTC and Pacific/Auckland dates differ here.
+// ---------------------------------------------------------------------------
+
+export const FIXED_NOW_MS = 1_900_000_000_000;
+export const FIXED_NOW_ISO = new Date(FIXED_NOW_MS).toISOString();
+export const ACCOUNT_ID = 'acct-officer-1';
+export const PROJECT_KEY = 'PRR';
+
+// ---------------------------------------------------------------------------
+// @forge/kvs
+// ---------------------------------------------------------------------------
+
+type Item = { key: string };
+
+const store = new Map<string, unknown>();
+const secrets = new Map<string, unknown>();
+const kvsCalls = { writes: [] as string[], getMany: 0 };
+const kvsFaults = { failSetKeys: new Set<string>() };
+
+const clone = <T>(v: T): T => (v === undefined ? v : (JSON.parse(JSON.stringify(v)) as T));
+const hasPrefix = (key: string, prefix: string): boolean => key.slice(0, prefix.length) === prefix;
+
+function validateBatch(items: Item[]): void {
+  if (items.length === 0) throw new Error('BATCH_EMPTY');
+  if (items.length > 25) throw new Error('BATCH_TOO_LARGE');
+  if (new Set(items.map((i) => i.key)).size !== items.length) throw new Error('BATCH_DUPLICATE_KEYS');
+}
+
+function write(key: string, value: unknown): void {
+  if (kvsFaults.failSetKeys.has(key)) throw new Error('injected write failure');
+  kvsCalls.writes.push(key);
+  store.set(key, clone(value));
+}
+
+function remove(key: string): void {
+  kvsCalls.writes.push(key);
+  store.delete(key);
+}
+
+function query() {
+  const state: { prefix: string | null; limit: number; cursor: string | null } = { prefix: null, limit: 10, cursor: null };
+  const builder = {
+    where(property: string, clause: { condition: string; values: [string] }) {
+      if (property !== 'key' || clause.condition !== 'BEGINS_WITH') throw new Error('QUERY_WHERE_INVALID');
+      state.prefix = clause.values[0];
+      return builder;
+    },
+    limit(n: number) {
+      if (n > 100) throw new Error('LIST_QUERY_LIMIT_EXCEEDED');
+      state.limit = n;
+      return builder;
+    },
+    cursor(c: string) {
+      state.cursor = c;
+      return builder;
+    },
+    async getMany() {
+      kvsCalls.getMany += 1;
+      const keys = [...store.keys()]
+        .filter((k) => state.prefix === null || hasPrefix(k, state.prefix))
+        .sort()
+        .filter((k) => state.cursor === null || k > state.cursor);
+      const page = keys.slice(0, state.limit);
+      const results = page.map((key) => ({ key, value: clone(store.get(key)) }));
+      const last = page[page.length - 1];
+      return keys.length > page.length && last !== undefined ? { results, nextCursor: last } : { results };
+    }
+  };
+  return builder;
+}
+
+const kvs = {
+  async get(key: string) {
+    return clone(store.get(key));
+  },
+  async set(key: string, value: unknown, options?: { keyPolicy?: string }) {
+    if (options?.keyPolicy === 'FAIL_IF_EXISTS' && store.has(key)) throw new Error('vendor collision');
+    write(key, value);
+  },
+  async delete(key: string) {
+    remove(key);
+  },
+  query,
+  async batchGet(items: Item[]) {
+    validateBatch(items);
+    const successfulKeys: Array<{ key: string; value: unknown }> = [];
+    for (const { key } of items) if (store.has(key)) successfulKeys.push({ key, value: clone(store.get(key)) });
+    return { successfulKeys, failedKeys: [] };
+  },
+  async batchSet(items: Array<{ key: string; value: unknown }>) {
+    validateBatch(items);
+    for (const { key, value } of items) write(key, value);
+    return { successfulKeys: items.map(({ key }) => ({ key })), failedKeys: [] };
+  },
+  async batchDelete(items: Item[]) {
+    validateBatch(items);
+    for (const { key } of items) remove(key);
+    return { successfulKeys: items, failedKeys: [] };
+  },
+  async getSecret(key: string) {
+    return clone(secrets.get(key));
+  },
+  async setSecret(key: string, value: unknown, options?: { keyPolicy?: string }) {
+    if (options?.keyPolicy === 'FAIL_IF_EXISTS' && secrets.has(key)) throw new Error('vendor collision');
+    kvsCalls.writes.push(`secret:${key}`);
+    secrets.set(key, clone(value));
+  },
+  transact() {
+    const ops: Array<{ key: string; value: unknown }> = [];
+    const builder = {
+      set(key: string, value: unknown) {
+        ops.push({ key, value });
+        return builder;
+      },
+      async execute() {
+        for (const op of ops) write(op.key, op.value);
+      }
+    };
+    return builder;
+  }
+};
+
+const WhereConditions = { beginsWith: (value: string) => ({ condition: 'BEGINS_WITH', values: [value] }) };
+
+export const kvsModule = { kvs, WhereConditions, default: kvs };
+
+// ---------------------------------------------------------------------------
+// @forge/api (programmable HTTP)
+// ---------------------------------------------------------------------------
+
+export type Product = 'jira' | 'confluence';
+
+export interface FakeRequest {
+  product: Product;
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  url: string;
+  body: unknown;
+}
+
+export interface FakeReply {
+  status: number;
+  body?: unknown;
+}
+
+type Handler = (req: FakeRequest, match: RegExpExecArray) => FakeReply | Promise<FakeReply>;
+
+const routes: Array<{ product: Product; method: string; pattern: RegExp; handler: Handler }> = [];
+const httpCalls: FakeRequest[] = [];
+const httpFaults = { confluenceThrows: false };
+
+/** Later registrations win, so a test can override one endpoint of the default site. */
+export function on(product: Product, method: string, pattern: RegExp, handler: Handler): void {
+  routes.unshift({ product, method, pattern, handler });
+}
+
+function response(reply: FakeReply) {
+  return {
+    ok: reply.status >= 200 && reply.status < 300,
+    status: reply.status,
+    statusText: String(reply.status),
+    headers: new Map<string, string>(),
+    json: async () => {
+      if (reply.body === undefined) throw new SyntaxError('Unexpected end of JSON input');
+      return clone(reply.body);
+    },
+    text: async () => (reply.body === undefined ? '' : JSON.stringify(reply.body))
+  };
+}
+
+async function dispatch(product: Product, r: { value: string }, init?: { method?: string; body?: unknown }) {
+  if (typeof r !== 'object' || r === null || typeof r.value !== 'string') throw new Error('requests must use a route');
+  const url = r.value;
+  const q = url.indexOf('?');
+  const path = q === -1 ? url : url.slice(0, q);
+  const req: FakeRequest = {
+    product,
+    method: (init?.method ?? 'GET').toUpperCase(),
+    path,
+    query: new URLSearchParams(q === -1 ? '' : url.slice(q + 1)),
+    url,
+    body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+  };
+  httpCalls.push(req);
+  if (product === 'confluence' && httpFaults.confluenceThrows) throw new Error('Confluence is not installed on this site');
+  for (const rt of routes) {
+    if (rt.product !== product || rt.method !== req.method) continue;
+    const m = rt.pattern.exec(path);
+    if (m !== null) return response(await rt.handler(req, m));
+  }
+  return response({ status: 404, body: { errorMessages: ['not found'] } });
+}
+
+const userClient = {
+  requestJira: (r: { value: string }, init?: { method?: string; body?: unknown }) => dispatch('jira', r, init),
+  requestConfluence: (r: { value: string }, init?: { method?: string; body?: unknown }) => dispatch('confluence', r, init)
+};
+
+const api = { asUser: () => userClient };
+
+export const apiModule = { default: api, route };
+
+// ---------------------------------------------------------------------------
+// Stateful site
+// ---------------------------------------------------------------------------
+
+export interface FakeIssue {
+  key: string;
+  id: string;
+  projectKey: string;
+  summary: string;
+  description: unknown | null;
+  comments: Array<{ id: string; author: Record<string, unknown>; created: string; body: unknown }>;
+}
+
+export const site = {
+  issues: new Map<string, FakeIssue>(),
+  nextIssueNumber: 1,
+  issueTypes: [] as Array<{ id: string; name: string; subtask: boolean }>,
+  createmetaStatus: 200,
+  createmetaTypes: null as null | Array<{ id: string; name: string; subtask: boolean }>,
+  projectTypes: null as null | Array<{ id: string; name: string; subtask: boolean }>,
+  permissions: { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true } as Record<string, boolean>,
+  issuePermissionOverrides: new Map<string, Record<string, boolean>>(),
+  timeZone: 'UTC' as string | null,
+  deleteStatus: 204,
+  transitions: [{ id: '21', name: 'Start review', to: { name: 'In Review' } }],
+  transitionReply: { status: 204 } as FakeReply,
+  confluenceStatus: 200,
+  spaces: [] as Array<{ id: string; key: string; name: string }>,
+  pages: new Map<string, { id: string; title: string; spaceId: string; storage: string; webui: string | null }>()
+};
+
+function issueTypesFor(kind: 'createmeta' | 'project') {
+  const override = kind === 'createmeta' ? site.createmetaTypes : site.projectTypes;
+  return override ?? site.issueTypes;
+}
+
+function permsFor(req: FakeRequest): FakeReply {
+  const issueKey = req.query.get('issueKey');
+  if (issueKey !== null && !site.issues.has(issueKey)) return { status: 404, body: { errorMessages: ['Issue does not exist'] } };
+  const overrides = issueKey !== null ? (site.issuePermissionOverrides.get(issueKey) ?? {}) : {};
+  const keys = (req.query.get('permissions') ?? '').split(',').filter((k) => k.length > 0);
+  const permissions: Record<string, unknown> = {};
+  for (const k of keys) permissions[k] = { key: k, havePermission: overrides[k] ?? site.permissions[k] ?? false };
+  return { status: 200, body: { permissions } };
+}
+
+function installDefaultSite(): void {
+  on('jira', 'GET', /^\/rest\/api\/3\/issue\/createmeta\/([^/]+)\/issuetypes$/, () =>
+    site.createmetaStatus === 200
+      ? { status: 200, body: { issueTypes: issueTypesFor('createmeta'), maxResults: 50, startAt: 0, total: issueTypesFor('createmeta').length } }
+      : { status: site.createmetaStatus, body: { errorMessages: ['nope'] } }
+  );
+  on('jira', 'GET', /^\/rest\/api\/3\/project\/([^/]+)$/, (_req, m) => ({
+    status: 200,
+    body: { key: m[1], issueTypes: issueTypesFor('project') }
+  }));
+  on('jira', 'POST', /^\/rest\/api\/3\/issue$/, (req) => {
+    const fields = (req.body as { fields: { project: { key: string }; summary: string; description: unknown } }).fields;
+    const n = site.nextIssueNumber;
+    site.nextIssueNumber += 1;
+    const key = `${fields.project.key}-${n}`;
+    site.issues.set(key, { key, id: String(10_000 + n), projectKey: fields.project.key, summary: fields.summary, description: fields.description, comments: [] });
+    return { status: 201, body: { id: String(10_000 + n), key, self: 'https://example.invalid/rest/api/3/issue/1' } };
+  });
+  on('jira', 'GET', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)$/, (_req, m) => {
+    const issue = site.issues.get(m[1]!);
+    if (issue === undefined) return { status: 404, body: { errorMessages: ['Issue does not exist'] } };
+    return {
+      status: 200,
+      body: {
+        key: issue.key,
+        id: issue.id,
+        self: 'https://example.invalid/rest/api/3/issue/' + issue.id,
+        fields: {
+          summary: issue.summary,
+          description: issue.description,
+          project: { key: issue.projectKey, avatarUrls: { '48x48': 'https://example.invalid/avatar.png' } },
+          reporter: { displayName: 'Reporter', emailAddress: 'reporter@example.invalid', avatarUrls: { '48x48': 'https://example.invalid/a.png' } },
+          created: 'created-at'
+        }
+      }
+    };
+  });
+  on('jira', 'DELETE', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)$/, (_req, m) => {
+    if (!site.issues.has(m[1]!)) return { status: 404, body: { errorMessages: ['Issue does not exist'] } };
+    if (site.deleteStatus === 204) site.issues.delete(m[1]!);
+    return { status: site.deleteStatus };
+  });
+  on('jira', 'GET', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/comment$/, (req, m) => {
+    const issue = site.issues.get(m[1]!);
+    if (issue === undefined) return { status: 404, body: {} };
+    const startAt = Number(req.query.get('startAt') ?? '0');
+    const max = Number(req.query.get('maxResults') ?? '50');
+    return {
+      status: 200,
+      body: { startAt, maxResults: max, total: issue.comments.length, comments: issue.comments.slice(startAt, startAt + max) }
+    };
+  });
+  on('jira', 'POST', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/comment$/, (req, m) => {
+    const issue = site.issues.get(m[1]!);
+    if (issue === undefined) return { status: 404, body: {} };
+    issue.comments.push({
+      id: String(issue.comments.length + 1),
+      author: { displayName: 'Officer' },
+      created: 'now',
+      body: (req.body as { body: unknown }).body
+    });
+    return { status: 201, body: { id: String(issue.comments.length) } };
+  });
+  on('jira', 'GET', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/transitions$/, (_req, m) =>
+    site.issues.has(m[1]!) ? { status: 200, body: { transitions: site.transitions } } : { status: 404, body: {} }
+  );
+  on('jira', 'POST', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/transitions$/, () => site.transitionReply);
+  on('jira', 'GET', /^\/rest\/api\/3\/mypermissions$/, (req) => permsFor(req));
+  on('jira', 'GET', /^\/rest\/api\/3\/myself$/, () => ({
+    status: 200,
+    body: {
+      accountId: ACCOUNT_ID,
+      emailAddress: 'officer@example.invalid',
+      avatarUrls: { '48x48': 'https://example.invalid/me.png' },
+      ...(site.timeZone === null ? {} : { timeZone: site.timeZone })
+    }
+  }));
+
+  on('confluence', 'GET', /^\/wiki\/api\/v2\/spaces$/, (req) => {
+    if (site.confluenceStatus !== 200) return { status: site.confluenceStatus, body: {} };
+    const limit = Number(req.query.get('limit') ?? '25');
+    return { status: 200, body: { results: site.spaces.slice(0, limit), _links: {} } };
+  });
+  on('confluence', 'GET', /^\/wiki\/api\/v2\/pages$/, () => {
+    if (site.confluenceStatus !== 200) return { status: site.confluenceStatus, body: {} };
+    return {
+      status: 200,
+      body: { results: [...site.pages.values()].map((p) => ({ id: p.id, title: p.title, spaceId: p.spaceId })), _links: {} }
+    };
+  });
+  on('confluence', 'GET', /^\/wiki\/api\/v2\/pages\/(\d+)$/, (_req, m) => {
+    if (site.confluenceStatus !== 200) return { status: site.confluenceStatus, body: {} };
+    const page = site.pages.get(m[1]!);
+    if (page === undefined) return { status: 404, body: {} };
+    return {
+      status: 200,
+      body: { id: page.id, title: page.title, spaceId: page.spaceId, body: { storage: { value: page.storage, representation: 'storage' } }, _links: { webui: page.webui } }
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Control surface
+// ---------------------------------------------------------------------------
+
+export const forge = {
+  store,
+  secrets,
+  kvsCalls,
+  kvsFaults,
+  httpCalls,
+  httpFaults,
+  site,
+  reset(): void {
+    store.clear();
+    secrets.clear();
+    kvsCalls.writes = [];
+    kvsCalls.getMany = 0;
+    kvsFaults.failSetKeys.clear();
+    routes.length = 0;
+    httpCalls.length = 0;
+    httpFaults.confluenceThrows = false;
+    site.issues.clear();
+    site.nextIssueNumber = 1;
+    site.issueTypes = [
+      { id: '10003', name: 'Sub-task', subtask: true },
+      { id: '10001', name: 'Bug', subtask: false },
+      { id: '10002', name: 'Task', subtask: false }
+    ];
+    site.createmetaStatus = 200;
+    site.createmetaTypes = null;
+    site.projectTypes = null;
+    site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true };
+    site.issuePermissionOverrides.clear();
+    site.timeZone = 'UTC';
+    site.deleteStatus = 204;
+    site.transitions = [{ id: '21', name: 'Start review', to: { name: 'In Review' } }];
+    site.transitionReply = { status: 204 };
+    site.confluenceStatus = 200;
+    site.spaces = [];
+    site.pages.clear();
+    installDefaultSite();
+  },
+  /** Adds an issue to the fake site without going through the API. */
+  addIssue(key: string, summary = 'Existing issue', extra: Partial<FakeIssue> = {}): FakeIssue {
+    const issue: FakeIssue = {
+      key,
+      id: String(20_000 + site.issues.size),
+      projectKey: key.slice(0, key.lastIndexOf('-')),
+      summary,
+      description: null,
+      comments: [],
+      ...extra
+    };
+    site.issues.set(key, issue);
+    return issue;
+  },
+  callsTo(method: string, pathPattern: RegExp): FakeRequest[] {
+    return httpCalls.filter((c) => c.method === method && pathPattern.test(c.path));
+  },
+  /** Every KVS key and Secret Store key with its serialized value. */
+  snapshot(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of store) out[k] = JSON.stringify(v);
+    for (const [k, v] of secrets) out[`secret:${k}`] = JSON.stringify(v);
+    return out;
+  }
+};
+
+export function actor(overrides: Partial<{ accountId: string; nowIso: string; projectKey: string | null }> = {}) {
+  return { accountId: ACCOUNT_ID, nowIso: FIXED_NOW_ISO, projectKey: PROJECT_KEY, ...overrides };
+}
+
+/** Simple ADF document with one paragraph per string. */
+export function adf(...paragraphs: string[]): unknown {
+  return { type: 'doc', version: 1, content: paragraphs.map((text) => ({ type: 'paragraph', content: [{ type: 'text', text }] })) };
+}
