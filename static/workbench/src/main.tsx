@@ -1,15 +1,28 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import '@atlaskit/css-reset';
-import { view } from '@forge/bridge';
 import App from './App';
 import './styles/tokens.css';
 
-async function bootstrap(): Promise<void> {
+function isEmbeddedIframe(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
   try {
-    await view.theme.enable();
+    return window.self !== window.top;
   } catch {
-    // Running outside a Forge host iframe (e.g., local preview or automated browser tests).
+    return true;
+  }
+}
+
+async function bootstrap(): Promise<void> {
+  if (isEmbeddedIframe()) {
+    try {
+      const { view } = await import('@forge/bridge');
+      await view.theme.enable();
+    } catch {
+      // Running outside a Forge host iframe (e.g., local preview or automated browser tests).
+    }
   }
 
   const rootElement = document.getElementById('root');

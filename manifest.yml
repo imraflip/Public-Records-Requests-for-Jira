@@ -5,6 +5,13 @@ modules:
       resolver:
         function: resolver
       title: Public Records Requests
+  jira:issuePanel:
+    - key: prr-issue-compliance-panel
+      resource: main
+      resolver:
+        function: resolver
+      title: Public Records Compliance
+      icon: resource:main;assets/prr-icon.svg
   function:
     - key: resolver
       handler: index.handler
@@ -30,3 +37,6 @@ permissions:
     - read:jira-user
     - read:page:confluence
     - read:space:confluence
+  content:
+    styles:
+      - unsafe-inline

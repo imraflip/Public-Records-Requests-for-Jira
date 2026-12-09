@@ -1,0 +1,398 @@
+/**
+ * Browser-safe TypeScript contracts mirroring the Forge backend resolver DTOs
+ * and statutory exemption catalog for Public Records Requests for Jira.
+ */
+
+export type CaseStatus =
+  | 'INTAKE'
+  | 'GATHERING'
+  | 'REVIEWING'
+  | 'ON_HOLD'
+  | 'READY_FOR_RELEASE'
+  | 'RELEASED'
+  | 'CLOSED';
+
+export type ExemptionCode =
+  | 'b(1)'
+  | 'b(2)'
+  | 'b(3)'
+  | 'b(4)'
+  | 'b(5)'
+  | 'b(6)'
+  | 'b(7)(A)'
+  | 'b(7)(C)'
+  | 'b(7)(E)'
+  | 'STATE-PII';
+
+export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE';
+
+export type PiiType = 'SSN' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
+export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED';
+
+export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT';
+export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED';
+
+export type ConflictType = 'WAIVER_WARNING' | 'CONSISTENCY_CONFLICT';
+export type ClockStatus = 'ON_TRACK' | 'DUE_SOON' | 'OVERDUE' | 'ON_HOLD' | 'COMPLETED';
+
+export type GateId =
+  | 'RECORDS_OR_DETERMINATION'
+  | 'PII_RADAR_RESOLVED'
+  | 'PROPOSALS_DECIDED'
+  | 'CONFLICTS_ACKNOWLEDGED'
+  | 'NO_ACTIVE_HOLD'
+  | 'RECEIPT_SEALED_AND_VALID';
+
+export interface ExemptionDefinition {
+  readonly code: ExemptionCode;
+  readonly title: string;
+  readonly scope: string;
+  readonly defaultPiiTypes: readonly PiiType[];
+}
+
+export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
+  {
+    code: 'b(1)',
+    title: 'Classified National Defense / Foreign Policy',
+    scope: 'Properly classified sensitive security information',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'b(2)',
+    title: 'Internal Personnel Rules & Practices',
+    scope: 'Solely internal agency personnel rules',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'b(3)',
+    title: 'Exempted by Separate Statute',
+    scope: 'Information barred from disclosure by specific statute',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'b(4)',
+    title: 'Trade Secrets & Commercial/Financial',
+    scope: 'Confidential commercial/financial data, vendor pricing, account/routing numbers',
+    defaultPiiTypes: ['ACCOUNT_NUMBER']
+  },
+  {
+    code: 'b(5)',
+    title: 'Inter-/Intra-Agency Privileged Memoranda',
+    scope: 'Deliberative process, attorney-client, attorney work product',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'b(6)',
+    title: 'Personal Privacy',
+    scope: 'Personnel/medical/similar files whose disclosure invades personal privacy',
+    defaultPiiTypes: ['SSN', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
+  },
+  {
+    code: 'b(7)(A)',
+    title: 'Law Enforcement — Pending Proceedings',
+    scope: 'Could reasonably interfere with active enforcement proceedings',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'b(7)(C)',
+    title: 'Law Enforcement — Personal Privacy',
+    scope: 'Law enforcement records creating unwarranted invasion of privacy',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'b(7)(E)',
+    title: 'Law Enforcement — Techniques & Procedures',
+    scope: 'Investigative techniques, tactical procedures, or guidelines',
+    defaultPiiTypes: []
+  },
+  {
+    code: 'STATE-PII',
+    title: 'State/Municipal Privacy Statute',
+    scope: 'Local statutory personal identifier protection',
+    defaultPiiTypes: []
+  }
+]);
+
+export const MIN_RATIONALE_LENGTH = 12;
+export const MIN_ACK_NOTE_LENGTH = 10;
+export const MAX_RECORD_BYTES = 102_400;
+
+export function getExemptionTitle(code: ExemptionCode): string {
+  const found = EXEMPTION_CATALOG.find((item) => item.code === code);
+  return found ? found.title : code;
+}
+
+export function isSealedStatus(status: CaseStatus): boolean {
+  return status === 'RELEASED' || status === 'CLOSED';
+}
+
+export interface Paragraph {
+  id: string;
+  index: number;
+  text: string;
+  textHash: string;
+}
+
+export interface ResponsiveRecord {
+  recordId: string;
+  issueKey: string;
+  title: string;
+  custodianLabel?: string;
+  sourceType: SourceType;
+  sourceRef: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  importedAt: string;
+  importedBy: string;
+  byteLength: number;
+  sourceHash: string;
+  paragraphs: Paragraph[];
+}
+
+export interface RecordSummary {
+  recordId: string;
+  title: string;
+  sourceType: SourceType;
+  sourceHash: string;
+  paragraphCount: number;
+}
+
+export interface PiiFinding {
+  id: string;
+  recordId: string;
+  paragraphId: string;
+  piiType: PiiType;
+  exactQuote: string;
+  startOffset: number;
+  endOffset: number;
+  suggestedExemptionCode: ExemptionCode;
+  status: PiiFindingStatus;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  dismissalNote?: string;
+}
+
+export interface RedactionItem {
+  id: string;
+  issueKey: string;
+  recordId: string;
+  paragraphId: string;
+  exactQuote: string;
+  startOffset: number;
+  endOffset: number;
+  exemptionCode: ExemptionCode;
+  rationale: string;
+  source: RedactionSource;
+  humanDecision: HumanDecision;
+  proposedBy: string;
+  proposedAt: string;
+  decidedBy?: string;
+  decidedAt?: string;
+  decisionNote?: string;
+  sourceFindingId?: string;
+}
+
+export interface HoldInterval {
+  id: string;
+  startedOn: string;
+  resumedOn: string | null;
+  reason: string;
+  actorAccountId: string;
+}
+
+export interface StatutoryExtension {
+  id: string;
+  addedBusinessDays: number;
+  statutoryBasis: string;
+  grantedOn: string;
+  actorAccountId: string;
+}
+
+export interface NoResponsiveRecordsDetermination {
+  signed: boolean;
+  rationale: string;
+  officerAccountId: string;
+  signedAt: string;
+}
+
+export interface PrrCase {
+  issueKey: string;
+  requestTitle: string;
+  requesterLabel?: string;
+  status: CaseStatus;
+  revision: number;
+  timeZone: string;
+  receivedOn: string;
+  baseBusinessDays: number;
+  useFederalHolidays: boolean;
+  customHolidays: string[];
+  holds: HoldInterval[];
+  extensions: StatutoryExtension[];
+  records: RecordSummary[];
+  noResponsiveRecordsDetermination: NoResponsiveRecordsDetermination | null;
+  createdAt: string;
+  createdBy: string;
+  finalizedAt: string | null;
+  finalizedOn: string | null;
+  officerAccountId: string | null;
+  isDemo: boolean;
+  demoSeedId: string | null;
+}
+
+export interface PrecedentConflict {
+  id: string;
+  type: ConflictType;
+  status: 'ACTIVE' | 'RESOLVED';
+  caseKey: string;
+  recordId: string;
+  paragraphId: string;
+  startOffset: number;
+  endOffset: number;
+  redactionId?: string;
+  precedentCaseKey: string;
+  precedentFingerprint: string;
+  precedentExemptionCode?: ExemptionCode;
+  detectedAt: string;
+  resolvedAt?: string;
+  acknowledged: boolean;
+  acknowledgmentNote?: string;
+  acknowledgedBy?: string;
+  acknowledgedAt?: string;
+}
+
+export interface ClockSnapshot {
+  asOfDate: string;
+  receivedOn: string;
+  baseBusinessDays: number;
+  extensionBusinessDays: number;
+  totalAllowedBusinessDays: number;
+  elapsedBusinessDays: number;
+  pausedBusinessDays: number;
+  remainingBusinessDays: number;
+  effectiveDueDate: string;
+  status: ClockStatus;
+}
+
+export interface GateCheckResult {
+  id: GateId;
+  passed: boolean;
+  reason: string;
+  blockingCount: number;
+}
+
+export interface ClosureGateEvaluation {
+  passed: boolean;
+  preReleasePassed: boolean;
+  gates: GateCheckResult[];
+  blockingSummary: string;
+}
+
+export interface ReceiptView {
+  sha256: string;
+  sealedAt: string;
+  deliveryChannel?: 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
+  deliveryRef?: string;
+}
+
+export interface CaseBundleView {
+  case: PrrCase;
+  records: ResponsiveRecord[];
+  findings: PiiFinding[];
+  redactions: RedactionItem[];
+  conflicts: PrecedentConflict[];
+  clock: ClockSnapshot;
+  gates: ClosureGateEvaluation;
+  receipt: ReceiptView | null;
+  revision: number;
+}
+
+export interface CaseSummaryView {
+  tracked: true;
+  issueKey: string;
+  requestTitle: string;
+  status: CaseStatus;
+  clock: ClockSnapshot;
+  counts: {
+    piiUnresolved: number;
+    pendingProposals: number;
+    activeConflicts: number;
+    records: number;
+  };
+  gates: ClosureGateEvaluation;
+  sealed: boolean;
+  isDemo: boolean;
+}
+
+export type CaseSummaryResponse = CaseSummaryView | { tracked: false };
+
+export type ConfluenceAvailability =
+  | { available: true }
+  | { available: false; reason: 'NOT_INSTALLED' | 'UNAUTHORIZED' | 'FORBIDDEN' | 'NOT_FOUND' | 'ERROR' };
+
+export interface ConfluenceSpace {
+  id: string;
+  key: string;
+  name: string;
+}
+
+export interface ConfluencePageRef {
+  id: string;
+  title: string;
+  spaceId: string;
+}
+
+export interface ConfluenceListing<T> {
+  available: boolean;
+  items: T[];
+  nextCursor: string | null;
+}
+
+export interface WorkspaceBootstrap {
+  projectKey: string | null;
+  currentUser: { accountId: string; timeZone: string | null };
+  confluence: ConfluenceAvailability;
+  cases: CaseSummaryView[];
+  demo: { seeded: boolean; entries: Array<{ demoSeedId: string; issueKey: string }> };
+}
+
+export interface IngestResult {
+  recordId: string;
+  paragraphCount: number;
+  findingsCount: number;
+  activeConflicts: number;
+  view: CaseBundleView;
+}
+
+export interface SeedResult {
+  entries: Array<{ demoSeedId: string; issueKey: string }>;
+  created: number;
+  reused: number;
+  rebuilt: number;
+}
+
+export interface ResetResult {
+  removedCases: number;
+  deletedIssues: number;
+  archivedIssues: number;
+}
+
+export type ResolverResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; errorCode: string; message: string; details?: Record<string, unknown> };
+
+export type IngestSourcePayload =
+  | { type: 'STRUCTURED_PASTE'; title: string; custodianLabel?: string; rawText: string }
+  | { type: 'JIRA_ISSUE_THREAD'; sourceIssueKey: string }
+  | { type: 'CONFLUENCE_PAGE'; pageId: string };
+
+export interface CreateCasePayload {
+  mode: 'CREATE_ISSUE' | 'EXISTING_ISSUE';
+  requestTitle: string;
+  requesterLabel?: string;
+  receivedOn?: string;
+  timeZone?: string;
+  baseBusinessDays?: number;
+  useFederalHolidays?: boolean;
+  customHolidays?: string[];
+  issueKey?: string;
+}

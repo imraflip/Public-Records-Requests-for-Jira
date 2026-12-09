@@ -1,0 +1,1993 @@
+/**
+ * Typed Custom UI bridge wrapper over @forge/bridge with a strict standalone
+ * preview store activated ONLY when running outside a Forge host iframe.
+ * Inside Jira Cloud, every resolver call goes directly to the Forge backend
+ * and never masks real backend or permission errors.
+ */
+import type {
+  CaseBundleView,
+  CaseStatus,
+  CaseSummaryResponse,
+  CaseSummaryView,
+  ClockSnapshot,
+  ClosureGateEvaluation,
+  ConfluenceAvailability,
+  ConfluenceListing,
+  ConfluencePageRef,
+  ConfluenceSpace,
+  CreateCasePayload,
+  ExemptionCode,
+  GateCheckResult,
+  HoldInterval,
+  IngestResult,
+  IngestSourcePayload,
+  PiiFinding,
+  PiiType,
+  PrecedentConflict,
+  PrrCase,
+  RedactionItem,
+  ResetResult,
+  ResolverResult,
+  ResponsiveRecord,
+  SeedResult,
+  WorkspaceBootstrap
+} from '../types/contracts';
+import {
+  MAX_RECORD_BYTES,
+  MIN_ACK_NOTE_LENGTH,
+  MIN_RATIONALE_LENGTH,
+  isSealedStatus
+} from '../types/contracts';
+import {
+  checkClientQuoteLeak,
+  collectSensitiveQuotes,
+  computeUpheldSpans,
+  sanitizeText,
+  utf8ByteLength
+} from '../utils/redactionProjection';
+
+export const WORKBENCH_MODULE_KEY = 'prr-workbench-project-page';
+export const ISSUE_PANEL_MODULE_KEY = 'prr-issue-compliance-panel';
+export const REVISION_CONFLICT_MESSAGE =
+  'This case changed since you loaded it. Reload the case and try again.';
+export const HOST_CONNECTION_ERROR_MESSAGE =
+  'Unable to connect to Jira. Reload the page.';
+
+export class HostConnectionError extends Error {
+  readonly detail: string;
+
+  constructor(message: string, detail: string) {
+    super(message);
+    this.name = 'HostConnectionError';
+    this.detail = detail;
+  }
+}
+
+export interface HostContext {
+  mode: 'forge' | 'standalone';
+  moduleKey: string;
+  projectKey: string | null;
+  issueKey: string | null;
+  siteUrl: string | null;
+  timeZone: string | null;
+}
+
+interface RawForgeContext {
+  moduleKey?: string;
+  siteUrl?: string;
+  timezone?: string;
+  extension?: {
+    project?: { key?: string };
+    issue?: { key?: string };
+  };
+}
+
+type ForgeBridgeModule = typeof import('@forge/bridge');
+
+let detectedMode: 'forge' | 'standalone' | null = null;
+let bridgePromise: Promise<ForgeBridgeModule> | null = null;
+
+function loadForgeBridge(): Promise<ForgeBridgeModule> {
+  if (!bridgePromise) {
+    bridgePromise = import('@forge/bridge').catch((err) => {
+      bridgePromise = null;
+      throw err;
+    });
+  }
+  return bridgePromise;
+}
+
+function readSearchParams(): URLSearchParams {
+  if (typeof window === 'undefined') {
+    return new URLSearchParams();
+  }
+  return new URLSearchParams(window.location.search);
+}
+
+function isTopLevelWindow(): boolean {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+}
+
+export async function getHostContext(): Promise<HostContext> {
+  if (!isTopLevelWindow()) {
+    detectedMode = 'forge';
+    let raw: RawForgeContext;
+    try {
+      const { view } = await loadForgeBridge();
+      raw = (await view.getContext()) as unknown as RawForgeContext;
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : 'Unable to establish a connection with the Forge Custom UI bridge.';
+      throw new HostConnectionError(HOST_CONNECTION_ERROR_MESSAGE, detail);
+    }
+
+    if (!raw || typeof raw.moduleKey !== 'string' || raw.moduleKey.trim().length === 0) {
+      throw new HostConnectionError(
+        HOST_CONNECTION_ERROR_MESSAGE,
+        'The Jira host context did not include a valid moduleKey.'
+      );
+    }
+
+    return {
+      mode: 'forge',
+      moduleKey: raw.moduleKey,
+      projectKey: raw.extension?.project?.key ?? null,
+      issueKey: raw.extension?.issue?.key ?? null,
+      siteUrl: raw.siteUrl ?? null,
+      timeZone: raw.timezone ?? null
+    };
+  }
+
+  const params = readSearchParams();
+  detectedMode = 'standalone';
+  const viewParam = params.get('view');
+  const isIssuePanel = viewParam === 'issuePanel' || viewParam === ISSUE_PANEL_MODULE_KEY;
+  const issueKeyParam = params.get('issueKey');
+  const defaultIssueKey = isIssuePanel
+    ? issueKeyParam ?? (params.get('tracked') === 'false' ? 'PRR-99' : 'PRR-2')
+    : issueKeyParam;
+
+  return {
+    mode: 'standalone',
+    moduleKey: isIssuePanel ? ISSUE_PANEL_MODULE_KEY : WORKBENCH_MODULE_KEY,
+    projectKey: params.get('projectKey') ?? 'PRR',
+    issueKey: defaultIssueKey,
+    siteUrl: null,
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  };
+}
+
+export async function navigateToWorkbench(
+  projectKey: string | null,
+  issueKey: string | null
+): Promise<void> {
+  if (issueKey) {
+    try {
+      window.sessionStorage.setItem('prr:preferredIssueKey', issueKey);
+    } catch {
+      // Ignore storage unavailability in sandboxed iframes.
+    }
+  }
+
+  if (detectedMode === 'forge' || !isTopLevelWindow()) {
+    const { NavigationTarget, router } = await loadForgeBridge();
+    await router.navigate({
+      target: NavigationTarget.Module,
+      moduleKey: WORKBENCH_MODULE_KEY,
+      ...(projectKey ? { projectKey } : {})
+    });
+    return;
+  }
+
+  if (typeof window !== 'undefined') {
+    const next = new URLSearchParams(window.location.search);
+    next.delete('view');
+    next.delete('tracked');
+    if (issueKey) {
+      next.set('issueKey', issueKey);
+    }
+    const query = next.toString();
+    window.location.assign(query ? `${window.location.pathname}?${query}` : window.location.pathname);
+  }
+}
+
+export function consumePreferredIssueKey(): string | null {
+  try {
+    const key = window.sessionStorage.getItem('prr:preferredIssueKey');
+    if (key) {
+      window.sessionStorage.removeItem('prr:preferredIssueKey');
+      return key;
+    }
+  } catch {
+    // Ignore storage unavailability.
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Core invocation dispatch
+// ---------------------------------------------------------------------------
+
+async function callResolver<T>(
+  key: string,
+  payload: Record<string, unknown> = {}
+): Promise<ResolverResult<T>> {
+  if (detectedMode === 'standalone' && isTopLevelWindow()) {
+    return handleStandaloneResolver<T>(key, payload);
+  }
+
+  try {
+    const { invoke } = await loadForgeBridge();
+    const res = await invoke<ResolverResult<T>>(key, payload);
+    if (res && typeof res === 'object' && 'ok' in res) {
+      return res;
+    }
+    return {
+      ok: false,
+      errorCode: 'INVALID_RESPONSE',
+      message: 'The resolver returned an unexpected response shape.'
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'BRIDGE_ERROR',
+      message: err instanceof Error ? err.message : 'Unable to reach the Forge resolver.'
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Typed Resolver API (strictly consuming the existing backend resolver keys)
+// ---------------------------------------------------------------------------
+
+export const prrApi = {
+  getWorkspaceBootstrap(): Promise<ResolverResult<WorkspaceBootstrap>> {
+    return callResolver<WorkspaceBootstrap>('getWorkspaceBootstrap', {});
+  },
+
+  createCase(payload: CreateCasePayload): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('createCase', payload as unknown as Record<string, unknown>);
+  },
+
+  getCaseBundle(issueKey: string): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('getCaseBundle', { issueKey });
+  },
+
+  getCaseSummary(issueKey: string): Promise<ResolverResult<CaseSummaryResponse>> {
+    return callResolver<CaseSummaryResponse>('getCaseSummary', { issueKey });
+  },
+
+  simulateClosureGate(issueKey: string): Promise<ResolverResult<ClosureGateEvaluation>> {
+    return callResolver<ClosureGateEvaluation>('simulateClosureGate', { issueKey });
+  },
+
+  ingestRecord(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    source: IngestSourcePayload;
+  }): Promise<ResolverResult<IngestResult>> {
+    return callResolver<IngestResult>('ingestRecord', payload);
+  },
+
+  rescanPii(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    recordId: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('rescanPii', payload);
+  },
+
+  resolvePiiFinding(
+    payload:
+      | {
+          issueKey: string;
+          expectedCaseRevision: number;
+          recordId: string;
+          findingId: string;
+          action: 'CONVERT';
+          exemptionCode?: ExemptionCode;
+          rationale: string;
+        }
+      | {
+          issueKey: string;
+          expectedCaseRevision: number;
+          recordId: string;
+          findingId: string;
+          action: 'DISMISS';
+          dismissalNote: string;
+        }
+  ): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('resolvePiiFinding', payload);
+  },
+
+  createManualRedaction(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    recordId: string;
+    paragraphId: string;
+    exactQuote: string;
+    startOffset?: number;
+    exemptionCode: ExemptionCode;
+    rationale: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('createManualRedaction', payload);
+  },
+
+  decideRedaction(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    recordId: string;
+    redactionId: string;
+    decision: 'UPHELD' | 'REJECTED';
+    exemptionCode?: ExemptionCode;
+    rationale?: string;
+    decisionNote?: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('decideRedaction', payload);
+  },
+
+  acknowledgeConflict(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    conflictId: string;
+    note: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('acknowledgeConflict', payload);
+  },
+
+  pauseHold(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    reason: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('pauseHold', payload);
+  },
+
+  resumeHold(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('resumeHold', payload);
+  },
+
+  grantExtension(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    addedBusinessDays: number;
+    statutoryBasis: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('grantExtension', payload);
+  },
+
+  signNoResponsiveRecords(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    rationale: string;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('signNoResponsiveRecords', payload);
+  },
+
+  transitionCaseStatus(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    to: CaseStatus;
+  }): Promise<ResolverResult<CaseBundleView>> {
+    return callResolver<CaseBundleView>('transitionCaseStatus', payload);
+  },
+
+  listConfluenceSpaces(cursor?: string): Promise<ResolverResult<ConfluenceListing<ConfluenceSpace>>> {
+    return callResolver<ConfluenceListing<ConfluenceSpace>>(
+      'listConfluenceSpaces',
+      cursor ? { cursor } : {}
+    );
+  },
+
+  searchConfluencePages(params: {
+    spaceId?: string;
+    titleContains?: string;
+    cursor?: string;
+  } = {}): Promise<ResolverResult<ConfluenceListing<ConfluencePageRef>>> {
+    return callResolver<ConfluenceListing<ConfluencePageRef>>('searchConfluencePages', params);
+  },
+
+  seedRealisticDemo(): Promise<ResolverResult<SeedResult>> {
+    return callResolver<SeedResult>('seedRealisticDemo', {});
+  },
+
+  resetDemo(): Promise<ResolverResult<ResetResult>> {
+    return callResolver<ResetResult>('resetDemo', {});
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Deterministic Standalone Preview Store (browser-only, active ONLY outside Forge)
+// Mirrors the 3 synthetic scenarios from demoSeeder.ts without hardcoded dates.
+// ---------------------------------------------------------------------------
+
+const DEMO_RELEASED_SENTENCE =
+  'The steel girder replacement schedule was approved by the Public Works Committee.';
+const DEMO_WITHHELD_FORMULA =
+  'Vendor escalation formula: base unit price times 1.035 per quarter';
+
+interface StandaloneCaseData {
+  case: PrrCase;
+  records: ResponsiveRecord[];
+  findings: PiiFinding[];
+  redactions: RedactionItem[];
+  conflicts: PrecedentConflict[];
+  receipt: CaseBundleView['receipt'];
+}
+
+interface StandaloneState {
+  initialized: boolean;
+  confluence: ConfluenceAvailability;
+  nextIssueNum: number;
+  cases: Map<string, StandaloneCaseData>;
+  demoEntries: Array<{ demoSeedId: string; issueKey: string }>;
+  conflictOncePending: boolean;
+}
+
+const STANDALONE_STATE: StandaloneState = {
+  initialized: false,
+  confluence: { available: true },
+  nextIssueNum: 4,
+  cases: new Map(),
+  demoEntries: [],
+  conflictOncePending: false
+};
+
+const STANDALONE_SPACES: ConfluenceSpace[] = [
+  { id: '1001', key: 'PW', name: 'Public Works Records' },
+  { id: '1002', key: 'CLERK', name: 'City Clerk Archive' }
+];
+
+const STANDALONE_PAGES: Array<ConfluencePageRef & { paragraphs: string[] }> = [
+  {
+    id: '2001',
+    spaceId: '1001',
+    title: 'North District Stormwater Culvert Maintenance Notes',
+    paragraphs: [
+      'Quarterly maintenance review for north district stormwater culverts.',
+      'Field engineer contact: a.rivera@cityworks.example or (555) 419-7721.',
+      'Draft cost estimate for pipe relining remains under internal engineering review.'
+    ]
+  },
+  {
+    id: '2002',
+    spaceId: '1002',
+    title: 'Municipal Procurement Policy Addendum',
+    paragraphs: [
+      'Public addendum documenting competitive sealed bid review steps for civic infrastructure.',
+      'Questions may be directed to the Municipal Clerk office during regular business hours.'
+    ]
+  }
+];
+
+function todayIsoUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function addCalendarDays(isoDate: string, deltaDays: number): string {
+  const parts = isoDate.split('-').map(Number);
+  const d = new Date(Date.UTC(parts[0] ?? 2000, (parts[1] ?? 1) - 1, parts[2] ?? 1));
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d.toISOString().slice(0, 10);
+}
+
+function isWeekday(isoDate: string): boolean {
+  const parts = isoDate.split('-').map(Number);
+  const day = new Date(Date.UTC(parts[0] ?? 2000, (parts[1] ?? 1) - 1, parts[2] ?? 1)).getUTCDay();
+  return day !== 0 && day !== 6;
+}
+
+function computeStandaloneClock(c: PrrCase): ClockSnapshot {
+  const today = todayIsoUtc();
+  const asOfDate = isSealedStatus(c.status) ? c.finalizedOn ?? today : today;
+  const extensionBusinessDays = c.extensions.reduce((acc, e) => acc + e.addedBusinessDays, 0);
+  const totalAllowedBusinessDays = c.baseBusinessDays + extensionBusinessDays;
+  const customSet = new Set(c.customHolidays);
+
+  const isPausedDay = (day: string): boolean =>
+    c.holds.some((h) => day >= h.startedOn && (h.resumedOn === null ? day <= asOfDate : day < h.resumedOn));
+
+  let elapsedBusinessDays = 0;
+  let pausedBusinessDays = 0;
+  let cursor = c.receivedOn;
+  let guard = 0;
+  while (cursor < asOfDate && guard < 400) {
+    cursor = addCalendarDays(cursor, 1);
+    guard += 1;
+    if (!isWeekday(cursor) || customSet.has(cursor)) continue;
+    if (isPausedDay(cursor)) pausedBusinessDays += 1;
+    else elapsedBusinessDays += 1;
+  }
+
+  let dueCursor = c.receivedOn;
+  let remainingWalk = totalAllowedBusinessDays + pausedBusinessDays;
+  let walkGuard = 0;
+  while (remainingWalk > 0 && walkGuard < 600) {
+    dueCursor = addCalendarDays(dueCursor, 1);
+    walkGuard += 1;
+    if (isWeekday(dueCursor) && !customSet.has(dueCursor)) {
+      remainingWalk -= 1;
+    }
+  }
+
+  const remainingBusinessDays = totalAllowedBusinessDays - elapsedBusinessDays;
+  const hasOpenHold = c.holds.some((h) => h.resumedOn === null);
+  let status: ClockSnapshot['status'] = 'ON_TRACK';
+  if (isSealedStatus(c.status)) status = 'COMPLETED';
+  else if (hasOpenHold) status = 'ON_HOLD';
+  else if (remainingBusinessDays < 0) status = 'OVERDUE';
+  else if (remainingBusinessDays <= 3) status = 'DUE_SOON';
+
+  return {
+    asOfDate,
+    receivedOn: c.receivedOn,
+    baseBusinessDays: c.baseBusinessDays,
+    extensionBusinessDays,
+    totalAllowedBusinessDays,
+    elapsedBusinessDays,
+    pausedBusinessDays,
+    remainingBusinessDays,
+    effectiveDueDate: dueCursor,
+    status
+  };
+}
+
+function scanStandalonePii(record: ResponsiveRecord): PiiFinding[] {
+  const findings: PiiFinding[] = [];
+  const patterns: Array<{ type: PiiType; regex: RegExp; code: ExemptionCode }> = [
+    { type: 'SSN', regex: /\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g, code: 'b(6)' },
+    { type: 'EMAIL', regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, code: 'b(6)' },
+    { type: 'PHONE', regex: /(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}\b/g, code: 'b(6)' },
+    {
+      type: 'STREET_ADDRESS',
+      regex: /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace)\.?(?:\s*(?:#|Apt|Suite|Ste|Unit)\s*[A-Za-z0-9-]+)?\b/gi,
+      code: 'b(6)'
+    },
+    {
+      type: 'ACCOUNT_NUMBER',
+      regex: /(?:Account|Acct|Routing|Policy|Card|Member|Bank)\s*(?:#|No\.?|Number)?\s*[:#-]?\s*[A-Z0-9][A-Z0-9-]{5,19}\b/gi,
+      code: 'b(4)'
+    }
+  ];
+
+  for (const p of record.paragraphs) {
+    const raw: Array<{ start: number; end: number; type: PiiType; quote: string; code: ExemptionCode }> = [];
+    for (const spec of patterns) {
+      spec.regex.lastIndex = 0;
+      let match: RegExpExecArray | null = spec.regex.exec(p.text);
+      while (match !== null) {
+        raw.push({
+          start: match.index,
+          end: match.index + match[0].length,
+          type: spec.type,
+          quote: match[0],
+          code: spec.code
+        });
+        match = spec.regex.exec(p.text);
+      }
+    }
+    raw.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+    const chosen: typeof raw = [];
+    for (const cand of raw) {
+      if (!chosen.some((c) => cand.start < c.end && cand.end > c.start)) {
+        chosen.push(cand);
+      }
+    }
+    chosen.sort((a, b) => a.start - b.start);
+    chosen.forEach((m, idx) => {
+      findings.push({
+        id: `pii-${record.recordId}-${p.id.toLowerCase()}-${idx + 1}`,
+        recordId: record.recordId,
+        paragraphId: p.id,
+        piiType: m.type,
+        exactQuote: m.quote,
+        startOffset: m.start,
+        endOffset: m.end,
+        suggestedExemptionCode: m.code,
+        status: 'DETECTED'
+      });
+    });
+  }
+  return findings;
+}
+
+function recomputeStandaloneConflicts(data: StandaloneCaseData): void {
+  const precedentCaseKey = STANDALONE_STATE.demoEntries.find(
+    (e) => e.demoSeedId === 'demo-prior-contract-precedent'
+  )?.issueKey;
+
+  if (!precedentCaseKey || precedentCaseKey === data.case.issueKey) {
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextDetected: PrecedentConflict[] = [];
+
+  for (const record of data.records) {
+    const upheldMap = computeUpheldSpans(record, data.redactions);
+
+    for (const p of record.paragraphs) {
+      const upheldSpans = upheldMap.get(p.id) ?? [];
+
+      // CONSISTENCY_CONFLICT: withheld formula appears unredacted in this paragraph.
+      const formulaIdx = p.text.indexOf(DEMO_WITHHELD_FORMULA);
+      if (formulaIdx !== -1) {
+        const formulaEnd = formulaIdx + DEMO_WITHHELD_FORMULA.length;
+        const covered = upheldSpans.some((s) => s.start <= formulaIdx && s.end >= formulaEnd);
+        if (!covered) {
+          nextDetected.push({
+            id: `conf-consistency-${record.recordId}-${p.id.toLowerCase()}`,
+            type: 'CONSISTENCY_CONFLICT',
+            status: 'ACTIVE',
+            caseKey: data.case.issueKey,
+            recordId: record.recordId,
+            paragraphId: p.id,
+            startOffset: formulaIdx,
+            endOffset: formulaEnd,
+            precedentCaseKey,
+            precedentFingerprint: 'fp-withheld-formula-b4',
+            precedentExemptionCode: 'b(4)',
+            detectedAt: nowIso,
+            acknowledged: false
+          });
+        }
+      }
+
+      // WAIVER_WARNING: officer proposes or upholds redacting text released unredacted in PRR-1.
+      for (const red of data.redactions) {
+        if (
+          red.recordId === record.recordId &&
+          red.paragraphId === p.id &&
+          red.humanDecision !== 'REJECTED' &&
+          (DEMO_RELEASED_SENTENCE.toLowerCase().includes(red.exactQuote.trim().toLowerCase()) ||
+            red.exactQuote.trim().toLowerCase().includes(DEMO_RELEASED_SENTENCE.toLowerCase()))
+        ) {
+          nextDetected.push({
+            id: `conf-waiver-${red.id}`,
+            type: 'WAIVER_WARNING',
+            status: 'ACTIVE',
+            caseKey: data.case.issueKey,
+            recordId: record.recordId,
+            paragraphId: p.id,
+            startOffset: red.startOffset,
+            endOffset: red.endOffset,
+            redactionId: red.id,
+            precedentCaseKey,
+            precedentFingerprint: 'fp-released-sentence',
+            detectedAt: nowIso,
+            acknowledged: false
+          });
+        }
+      }
+    }
+  }
+
+  const existingById = new Map(data.conflicts.map((c) => [c.id, c]));
+  const activeIds = new Set(nextDetected.map((c) => c.id));
+  const merged: PrecedentConflict[] = [];
+
+  for (const det of nextDetected) {
+    const prev = existingById.get(det.id);
+    if (prev) {
+      const nextItem: PrecedentConflict = {
+        ...prev,
+        status: 'ACTIVE'
+      };
+      delete nextItem.resolvedAt;
+      merged.push(nextItem);
+    } else {
+      merged.push(det);
+    }
+  }
+
+  for (const prev of data.conflicts) {
+    if (!activeIds.has(prev.id)) {
+      merged.push({
+        ...prev,
+        status: 'RESOLVED',
+        resolvedAt: prev.resolvedAt ?? nowIso
+      });
+    }
+  }
+
+  data.conflicts = merged;
+}
+
+function evaluateStandaloneGates(data: StandaloneCaseData): ClosureGateEvaluation {
+  const hasRecordsOrDet =
+    data.records.length > 0 || data.case.noResponsiveRecordsDetermination?.signed === true;
+  const piiDetected = data.findings.filter((f) => f.status === 'DETECTED').length;
+  const pendingProps = data.redactions.filter((r) => r.humanDecision === 'PENDING').length;
+  const unackConflicts = data.conflicts.filter((c) => c.status === 'ACTIVE' && !c.acknowledged).length;
+  const openHolds = data.case.holds.filter((h) => h.resumedOn === null).length;
+  const receiptValid = data.receipt !== null && isSealedStatus(data.case.status);
+
+  const gates: GateCheckResult[] = [
+    {
+      id: 'RECORDS_OR_DETERMINATION',
+      passed: hasRecordsOrDet,
+      reason: hasRecordsOrDet
+        ? 'Responsive records or signed determination recorded.'
+        : 'Ingest at least one responsive record or sign a No Responsive Records determination.',
+      blockingCount: hasRecordsOrDet ? 0 : 1
+    },
+    {
+      id: 'PII_RADAR_RESOLVED',
+      passed: piiDetected === 0,
+      reason:
+        piiDetected === 0
+          ? 'All deterministic PII Radar hits are resolved.'
+          : `${piiDetected} unresolved PII Radar hit${piiDetected === 1 ? '' : 's'} remain.`,
+      blockingCount: piiDetected
+    },
+    {
+      id: 'PROPOSALS_DECIDED',
+      passed: pendingProps === 0,
+      reason:
+        pendingProps === 0
+          ? 'All redaction proposals have a human officer decision.'
+          : `${pendingProps} pending redaction proposal${pendingProps === 1 ? '' : 's'} await review.`,
+      blockingCount: pendingProps
+    },
+    {
+      id: 'CONFLICTS_ACKNOWLEDGED',
+      passed: unackConflicts === 0,
+      reason:
+        unackConflicts === 0
+          ? 'No unacknowledged precedent conflicts.'
+          : `${unackConflicts} active precedent conflict${unackConflicts === 1 ? '' : 's'} require resolution or acknowledgment.`,
+      blockingCount: unackConflicts
+    },
+    {
+      id: 'NO_ACTIVE_HOLD',
+      passed: openHolds === 0,
+      reason:
+        openHolds === 0
+          ? 'No active clarification hold on the statutory clock.'
+          : 'An active clarification hold must be resumed before release.',
+      blockingCount: openHolds
+    },
+    {
+      id: 'RECEIPT_SEALED_AND_VALID',
+      passed: receiptValid,
+      reason: receiptValid
+        ? 'Canonical SHA-256 release receipt is sealed and valid.'
+        : 'Case release receipt has not been sealed yet.',
+      blockingCount: receiptValid ? 0 : 1
+    }
+  ];
+
+  const preReleasePassed = gates.slice(0, 5).every((g) => g.passed);
+  const passed = gates.every((g) => g.passed);
+  const failing = gates.filter((g) => !g.passed).map((g) => g.reason);
+
+  return {
+    passed,
+    preReleasePassed,
+    gates,
+    blockingSummary: failing.join(' ')
+  };
+}
+
+function toBundleView(data: StandaloneCaseData): CaseBundleView {
+  return {
+    case: data.case,
+    records: data.records,
+    findings: data.findings,
+    redactions: data.redactions,
+    conflicts: data.conflicts,
+    clock: computeStandaloneClock(data.case),
+    gates: evaluateStandaloneGates(data),
+    receipt: data.receipt,
+    revision: data.case.revision
+  };
+}
+
+function toSummaryView(data: StandaloneCaseData): CaseSummaryView {
+  return {
+    tracked: true,
+    issueKey: data.case.issueKey,
+    requestTitle: data.case.requestTitle,
+    status: data.case.status,
+    clock: computeStandaloneClock(data.case),
+    counts: {
+      piiUnresolved: data.findings.filter((f) => f.status === 'DETECTED').length,
+      pendingProposals: data.redactions.filter((r) => r.humanDecision === 'PENDING').length,
+      activeConflicts: data.conflicts.filter((c) => c.status === 'ACTIVE').length,
+      records: data.records.length
+    },
+    gates: evaluateStandaloneGates(data),
+    sealed: isSealedStatus(data.case.status),
+    isDemo: data.case.isDemo
+  };
+}
+
+function buildRecordFromParagraphs(
+  issueKey: string,
+  recordId: string,
+  title: string,
+  custodianLabel: string | undefined,
+  sourceType: ResponsiveRecord['sourceType'],
+  sourceRef: string,
+  paragraphTexts: readonly string[],
+  nowIso: string
+): ResponsiveRecord {
+  const sanitized = paragraphTexts.map((t) => sanitizeText(t.trim())).filter((t) => t.length > 0);
+  const rawJoined = sanitized.join('\n\n');
+  return {
+    recordId,
+    issueKey,
+    title,
+    ...(custodianLabel ? { custodianLabel } : {}),
+    sourceType,
+    sourceRef,
+    importedAt: nowIso,
+    importedBy: 'officer-demo-1',
+    byteLength: utf8ByteLength(rawJoined),
+    sourceHash: `demo-hash-${recordId}`,
+    paragraphs: sanitized.map((text, idx) => ({
+      id: `P-${String(idx + 1).padStart(2, '0')}`,
+      index: idx,
+      text,
+      textHash: `phash-${recordId}-${idx + 1}`
+    }))
+  };
+}
+
+function seedStandaloneCases(): SeedResult {
+  const nowIso = new Date().toISOString();
+  const today = todayIsoUtc();
+  let created = 0;
+  let reused = 0;
+
+  const ensureDemo = (seedId: string, preferredKey: string, builder: (key: string) => StandaloneCaseData): void => {
+    const existing = STANDALONE_STATE.demoEntries.find((e) => e.demoSeedId === seedId);
+    if (existing && STANDALONE_STATE.cases.has(existing.issueKey)) {
+      reused += 1;
+      return;
+    }
+    const key = STANDALONE_STATE.cases.has(preferredKey)
+      ? `PRR-${STANDALONE_STATE.nextIssueNum++}`
+      : preferredKey;
+    STANDALONE_STATE.demoEntries = [
+      ...STANDALONE_STATE.demoEntries.filter((e) => e.demoSeedId !== seedId),
+      { demoSeedId: seedId, issueKey: key }
+    ];
+    STANDALONE_STATE.cases.set(key, builder(key));
+    created += 1;
+  };
+
+  // 1. Precedent Case (Released & Sealed)
+  ensureDemo('demo-prior-contract-precedent', 'PRR-1', (issueKey) => {
+    const rec = buildRecordFromParagraphs(
+      issueKey,
+      'rec-precedent-1',
+      'Released contract file: river crossing rehabilitation',
+      'Public Works Contracts Office',
+      'STRUCTURED_PASTE',
+      'demo:demo-prior-contract-precedent',
+      [
+        'Contract file summary for the river crossing rehabilitation project, prepared for public release.',
+        `${DEMO_RELEASED_SENTENCE} Work proceeded in three stages across the spring construction season.`,
+        `${DEMO_WITHHELD_FORMULA}. The contractor supplied this pricing method in confidence.`,
+        'Inspection reports, change orders and final acceptance letters were released to the requester in full.'
+      ],
+      nowIso
+    );
+    const p3 = rec.paragraphs[2]!;
+    const formulaStart = p3.text.indexOf(DEMO_WITHHELD_FORMULA);
+    const prrCase: PrrCase = {
+      issueKey,
+      requestTitle: 'Prior Infrastructure Contract Disclosure',
+      requesterLabel: 'Riverside Civic Journal (synthetic requester)',
+      status: 'RELEASED',
+      revision: 3,
+      timeZone: 'UTC',
+      receivedOn: addCalendarDays(today, -40),
+      baseBusinessDays: 20,
+      useFederalHolidays: true,
+      customHolidays: [],
+      holds: [],
+      extensions: [],
+      records: [
+        {
+          recordId: rec.recordId,
+          title: rec.title,
+          sourceType: rec.sourceType,
+          sourceHash: rec.sourceHash,
+          paragraphCount: rec.paragraphs.length
+        }
+      ],
+      noResponsiveRecordsDetermination: null,
+      createdAt: nowIso,
+      createdBy: 'officer-demo-1',
+      finalizedAt: nowIso,
+      finalizedOn: addCalendarDays(today, -15),
+      officerAccountId: 'officer-demo-1',
+      isDemo: true,
+      demoSeedId: 'demo-prior-contract-precedent'
+    };
+    return {
+      case: prrCase,
+      records: [rec],
+      findings: [],
+      redactions: [
+        {
+          id: 'red-demo-prec-1',
+          issueKey,
+          recordId: rec.recordId,
+          paragraphId: p3.id,
+          exactQuote: DEMO_WITHHELD_FORMULA,
+          startOffset: formulaStart,
+          endOffset: formulaStart + DEMO_WITHHELD_FORMULA.length,
+          exemptionCode: 'b(4)',
+          rationale:
+            'Confidential commercial pricing method submitted by the contractor under a confidentiality agreement.',
+          source: 'OFFICER_MANUAL',
+          humanDecision: 'UPHELD',
+          proposedBy: 'officer-demo-1',
+          proposedAt: nowIso,
+          decidedBy: 'officer-demo-1',
+          decidedAt: nowIso
+        }
+      ],
+      conflicts: [],
+      receipt: {
+        sha256: '8f4c2b91e7a03d6f5c1a48b29d7e01f3a6c8e2b4d9f1037a5b6c8d9e0f1a2b3c',
+        sealedAt: nowIso,
+        deliveryChannel: 'JIRA_COMMENT_FALLBACK',
+        deliveryRef: 'comment-10001'
+      }
+    };
+  });
+
+  // 2. Bridge Inspection Case (Active Review with all 5 PII types, 2 Rovo proposals, live Consistency Conflict)
+  ensureDemo('demo-bridge-inspection', 'PRR-2', (issueKey) => {
+    const rec = buildRecordFromParagraphs(
+      issueKey,
+      'rec-bridge-1',
+      'Bridge inspection file and repair bid summary',
+      'Bridge Maintenance Division',
+      'STRUCTURED_PASTE',
+      'demo:demo-bridge-inspection',
+      [
+        'Consolidated inspection file and repair bid summary for the Elm Creek bridge.',
+        'Lead inspector J. Miller (SSN 412-55-8192) can be reached at j.miller@cityworks.example or (555) 234-8910.',
+        'Correspondence for the inspector is mailed to 742 Evergreen Terrace in the north district.',
+        'Retainage payments are deposited to Account #: 8842-9910-4421 at the municipal treasury.',
+        DEMO_RELEASED_SENTENCE,
+        `${DEMO_WITHHELD_FORMULA}. The current bid package repeats this pricing method.`,
+        'The low bidder quoted a unit price of $142,500 per span for deck rehabilitation.',
+        "Engineer's preliminary view: retrofit may be deferred until the next capital budget cycle."
+      ],
+      nowIso
+    );
+    const p7 = rec.paragraphs[6]!;
+    const p8 = rec.paragraphs[7]!;
+    const q1 = 'unit price of $142,500 per span';
+    const q2 = "Engineer's preliminary view: retrofit may be deferred";
+    const s1 = p7.text.indexOf(q1);
+    const s2 = p8.text.indexOf(q2);
+
+    const data: StandaloneCaseData = {
+      case: {
+        issueKey,
+        requestTitle: 'Municipal Bridge Inspection & Structural Repair Bids',
+        requesterLabel: 'Elm Creek Neighborhood Association (synthetic requester)',
+        status: 'REVIEWING',
+        revision: 2,
+        timeZone: 'UTC',
+        receivedOn: addCalendarDays(today, -12),
+        baseBusinessDays: 20,
+        useFederalHolidays: true,
+        customHolidays: [],
+        holds: [],
+        extensions: [],
+        records: [
+          {
+            recordId: rec.recordId,
+            title: rec.title,
+            sourceType: rec.sourceType,
+            sourceHash: rec.sourceHash,
+            paragraphCount: rec.paragraphs.length
+          }
+        ],
+        noResponsiveRecordsDetermination: null,
+        createdAt: nowIso,
+        createdBy: 'officer-demo-1',
+        finalizedAt: null,
+        finalizedOn: null,
+        officerAccountId: null,
+        isDemo: true,
+        demoSeedId: 'demo-bridge-inspection'
+      },
+      records: [rec],
+      findings: scanStandalonePii(rec),
+      redactions: [
+        {
+          id: 'red-demo-rovo-1',
+          issueKey,
+          recordId: rec.recordId,
+          paragraphId: p7.id,
+          exactQuote: q1,
+          startOffset: s1,
+          endOffset: s1 + q1.length,
+          exemptionCode: 'b(4)',
+          rationale: 'Bid pricing is confidential commercial information supplied by the bidder.',
+          source: 'ROVO_AGENT',
+          humanDecision: 'PENDING',
+          proposedBy: 'rovo-agent',
+          proposedAt: nowIso
+        },
+        {
+          id: 'red-demo-rovo-2',
+          issueKey,
+          recordId: rec.recordId,
+          paragraphId: p8.id,
+          exactQuote: q2,
+          startOffset: s2,
+          endOffset: s2 + q2.length,
+          exemptionCode: 'b(5)',
+          rationale: 'Predecisional engineering opinion that forms part of the deliberative process.',
+          source: 'ROVO_AGENT',
+          humanDecision: 'PENDING',
+          proposedBy: 'rovo-agent',
+          proposedAt: nowIso
+        }
+      ],
+      conflicts: [],
+      receipt: null
+    };
+    recomputeStandaloneConflicts(data);
+    return data;
+  });
+
+  // 3. Incident Hold Case (On Clarification Hold + 10-day Extension)
+  ensureDemo('demo-incident-hold', 'PRR-3', (issueKey) => {
+    const rec = buildRecordFromParagraphs(
+      issueKey,
+      'rec-hold-1',
+      'Fleet incident memo and dispatch log',
+      'Fleet Services',
+      'STRUCTURED_PASTE',
+      'demo:demo-incident-hold',
+      [
+        'Fleet incident memo: a plow truck sideswiped a parked trailer during overnight snow operations.',
+        'Dispatch log: the operator radioed the yard supervisor at (555) 381-2297 immediately after the incident.',
+        "Supervisor's draft finding: operator fatigue likely contributed to the incident.",
+        'Repair estimates and photographs are attached to the claim file.'
+      ],
+      nowIso
+    );
+    const p3 = rec.paragraphs[2]!;
+    const q = "Supervisor's draft finding: operator fatigue likely contributed";
+    const s = p3.text.indexOf(q);
+
+    return {
+      case: {
+        issueKey,
+        requestTitle: 'Public Works Fleet Incident Memo & Dispatch Log',
+        requesterLabel: 'Synthetic insurance adjuster',
+        status: 'ON_HOLD',
+        revision: 2,
+        timeZone: 'UTC',
+        receivedOn: addCalendarDays(today, -30),
+        baseBusinessDays: 20,
+        useFederalHolidays: true,
+        customHolidays: [],
+        holds: [
+          {
+            id: 'hold-demo-1',
+            startedOn: addCalendarDays(today, -7),
+            resumedOn: null,
+            reason: 'Awaiting requester clarification of date range',
+            actorAccountId: 'officer-demo-1'
+          }
+        ],
+        extensions: [
+          {
+            id: 'ext-demo-1',
+            addedBusinessDays: 10,
+            statutoryBasis: 'Unusual circumstances requiring multi-division record retrieval',
+            grantedOn: addCalendarDays(today, -14),
+            actorAccountId: 'officer-demo-1'
+          }
+        ],
+        records: [
+          {
+            recordId: rec.recordId,
+            title: rec.title,
+            sourceType: rec.sourceType,
+            sourceHash: rec.sourceHash,
+            paragraphCount: rec.paragraphs.length
+          }
+        ],
+        noResponsiveRecordsDetermination: null,
+        createdAt: nowIso,
+        createdBy: 'officer-demo-1',
+        finalizedAt: null,
+        finalizedOn: null,
+        officerAccountId: null,
+        isDemo: true,
+        demoSeedId: 'demo-incident-hold'
+      },
+      records: [rec],
+      findings: scanStandalonePii(rec),
+      redactions: [
+        {
+          id: 'red-demo-hold-1',
+          issueKey,
+          recordId: rec.recordId,
+          paragraphId: p3.id,
+          exactQuote: q,
+          startOffset: s,
+          endOffset: s + q.length,
+          exemptionCode: 'b(5)',
+          rationale: 'Draft supervisory conclusion that remains predecisional and deliberative.',
+          source: 'ROVO_AGENT',
+          humanDecision: 'PENDING',
+          proposedBy: 'rovo-agent',
+          proposedAt: nowIso
+        }
+      ],
+      conflicts: [],
+      receipt: null
+    };
+  });
+
+  return {
+    entries: [...STANDALONE_STATE.demoEntries],
+    created,
+    reused,
+    rebuilt: 0
+  };
+}
+
+function ensureStandaloneInitialized(): void {
+  if (STANDALONE_STATE.initialized) {
+    return;
+  }
+  STANDALONE_STATE.initialized = true;
+  const params = readSearchParams();
+  if (params.get('confluence') === 'false') {
+    STANDALONE_STATE.confluence = { available: false, reason: 'NOT_INSTALLED' };
+  }
+  if (params.get('simulateConflict') === 'true') {
+    STANDALONE_STATE.conflictOncePending = true;
+  }
+  if (params.get('empty') !== 'true') {
+    seedStandaloneCases();
+  }
+}
+
+function issueSortNumber(issueKey: string): number {
+  const n = Number(issueKey.slice(issueKey.lastIndexOf('-') + 1));
+  return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+}
+
+function checkRevisionAndWritable(
+  issueKey: string,
+  expectedRevision: number,
+  allowLockedReturnToReview = false
+): { ok: true; data: StandaloneCaseData } | { ok: false; res: ResolverResult<never> } {
+  const data = STANDALONE_STATE.cases.get(issueKey);
+  if (!data) {
+    return {
+      ok: false,
+      res: {
+        ok: false,
+        errorCode: 'CASE_NOT_FOUND',
+        message: 'No public records case is tracked for this issue.'
+      }
+    };
+  }
+  if (STANDALONE_STATE.conflictOncePending || data.case.revision !== expectedRevision) {
+    STANDALONE_STATE.conflictOncePending = false;
+    return {
+      ok: false,
+      res: {
+        ok: false,
+        errorCode: 'KVS_REVISION_CONFLICT',
+        message: REVISION_CONFLICT_MESSAGE
+      }
+    };
+  }
+  if (isSealedStatus(data.case.status)) {
+    return {
+      ok: false,
+      res: {
+        ok: false,
+        errorCode: 'CASE_SEALED',
+        message: 'This case is sealed and can no longer change.'
+      }
+    };
+  }
+  if (data.case.status === 'READY_FOR_RELEASE' && !allowLockedReturnToReview) {
+    return {
+      ok: false,
+      res: {
+        ok: false,
+        errorCode: 'CASE_LOCKED_FOR_RELEASE',
+        message: 'This case is locked for release. Move it back to review to make changes.'
+      }
+    };
+  }
+  return { ok: true, data };
+}
+
+function handleStandaloneResolver<T>(
+  key: string,
+  payload: Record<string, unknown>
+): ResolverResult<T> {
+  ensureStandaloneInitialized();
+  const nowIso = new Date().toISOString();
+  const today = todayIsoUtc();
+
+  switch (key) {
+    case 'getWorkspaceBootstrap': {
+      const sortedCases = [...STANDALONE_STATE.cases.values()]
+        .sort((a, b) => issueSortNumber(a.case.issueKey) - issueSortNumber(b.case.issueKey))
+        .map(toSummaryView);
+      const bootstrap: WorkspaceBootstrap = {
+        projectKey: 'PRR',
+        currentUser: { accountId: 'officer-demo-1', timeZone: 'UTC' },
+        confluence: STANDALONE_STATE.confluence,
+        cases: sortedCases,
+        demo: {
+          seeded: STANDALONE_STATE.demoEntries.length > 0,
+          entries: [...STANDALONE_STATE.demoEntries]
+        }
+      };
+      return { ok: true, data: bootstrap as T };
+    }
+
+    case 'getCaseBundle': {
+      const issueKey = String(payload.issueKey ?? '');
+      const data = STANDALONE_STATE.cases.get(issueKey);
+      if (!data) {
+        return {
+          ok: false,
+          errorCode: 'CASE_NOT_FOUND',
+          message: 'No public records case is tracked for this issue.'
+        };
+      }
+      return { ok: true, data: toBundleView(data) as T };
+    }
+
+    case 'getCaseSummary': {
+      const params = readSearchParams();
+      if (params.get('tracked') === 'false') {
+        const issueKey = String(payload.issueKey ?? '');
+        const existing = STANDALONE_STATE.cases.get(issueKey);
+        if (!existing) {
+          return { ok: true, data: { tracked: false } as T };
+        }
+      }
+      const issueKey = String(payload.issueKey ?? '');
+      const data = STANDALONE_STATE.cases.get(issueKey);
+      if (!data) {
+        return { ok: true, data: { tracked: false } as T };
+      }
+      return { ok: true, data: toSummaryView(data) as T };
+    }
+
+    case 'simulateClosureGate': {
+      const issueKey = String(payload.issueKey ?? '');
+      const data = STANDALONE_STATE.cases.get(issueKey);
+      if (!data) {
+        return {
+          ok: false,
+          errorCode: 'CASE_NOT_FOUND',
+          message: 'No public records case is tracked for this issue.'
+        };
+      }
+      return { ok: true, data: evaluateStandaloneGates(data) as T };
+    }
+
+    case 'createCase': {
+      const mode = String(payload.mode ?? 'CREATE_ISSUE');
+      const requestTitle = String(payload.requestTitle ?? '').trim();
+      if (!requestTitle) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Request title is required.' };
+      }
+      const issueKey =
+        mode === 'EXISTING_ISSUE'
+          ? String(payload.issueKey ?? '').trim().toUpperCase()
+          : `PRR-${STANDALONE_STATE.nextIssueNum++}`;
+      if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(issueKey)) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PAYLOAD',
+          message: 'Invalid issueKey: expected format like PRR-14.'
+        };
+      }
+      if (STANDALONE_STATE.cases.has(issueKey)) {
+        return {
+          ok: false,
+          errorCode: 'CASE_ALREADY_EXISTS',
+          message: 'A public records case already exists for this issue.'
+        };
+      }
+      const receivedOn = typeof payload.receivedOn === 'string' && payload.receivedOn ? payload.receivedOn : today;
+      if (receivedOn > today) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PAYLOAD',
+          message: 'Invalid receivedOn: must not be in the future.'
+        };
+      }
+      const baseBusinessDays =
+        typeof payload.baseBusinessDays === 'number' ? payload.baseBusinessDays : 20;
+      const customHolidays = Array.isArray(payload.customHolidays)
+        ? payload.customHolidays.filter((x): x is string => typeof x === 'string')
+        : [];
+      const requesterLabel =
+        typeof payload.requesterLabel === 'string' && payload.requesterLabel.trim().length > 0
+          ? payload.requesterLabel.trim()
+          : undefined;
+      const newCase: PrrCase = {
+        issueKey,
+        requestTitle,
+        ...(requesterLabel ? { requesterLabel } : {}),
+        status: 'INTAKE',
+        revision: 1,
+        timeZone: typeof payload.timeZone === 'string' && payload.timeZone ? payload.timeZone : 'UTC',
+        receivedOn,
+        baseBusinessDays,
+        useFederalHolidays: payload.useFederalHolidays !== false,
+        customHolidays,
+        holds: [],
+        extensions: [],
+        records: [],
+        noResponsiveRecordsDetermination: null,
+        createdAt: nowIso,
+        createdBy: 'officer-demo-1',
+        finalizedAt: null,
+        finalizedOn: null,
+        officerAccountId: null,
+        isDemo: false,
+        demoSeedId: null
+      };
+      const data: StandaloneCaseData = {
+        case: newCase,
+        records: [],
+        findings: [],
+        redactions: [],
+        conflicts: [],
+        receipt: null
+      };
+      STANDALONE_STATE.cases.set(issueKey, data);
+      return { ok: true, data: toBundleView(data) as T };
+    }
+
+    case 'ingestRecord': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const source = payload.source as IngestSourcePayload | undefined;
+      if (!source) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Ingestion source is required.' };
+      }
+
+      let title = '';
+      let custodianLabel: string | undefined;
+      let sourceRef = '';
+      let rawText = '';
+
+      if (source.type === 'STRUCTURED_PASTE') {
+        title = source.title.trim();
+        custodianLabel = source.custodianLabel?.trim() || undefined;
+        rawText = source.rawText;
+        sourceRef = `paste:${Date.now()}`;
+      } else if (source.type === 'JIRA_ISSUE_THREAD') {
+        const srcKey = source.sourceIssueKey.trim().toUpperCase();
+        if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(srcKey)) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_PAYLOAD',
+            message: 'Invalid sourceIssueKey: expected format like OPS-42.'
+          };
+        }
+        title = `${srcKey}: Custodian thread export`;
+        custodianLabel = `Jira issue ${srcKey}`;
+        sourceRef = srcKey;
+        rawText = [
+          `Custodian discussion summary imported from ${srcKey}.`,
+          '[Comment by Alex Rivera] Verified responsive inspection memo and contact j.miller@cityworks.example.'
+        ].join('\n\n');
+      } else {
+        if (!STANDALONE_STATE.confluence.available) {
+          return {
+            ok: false,
+            errorCode: 'CONFLUENCE_UNAVAILABLE',
+            message: 'Confluence is not connected on this site.'
+          };
+        }
+        const page = STANDALONE_PAGES.find((p) => p.id === source.pageId);
+        if (!page) {
+          return { ok: false, errorCode: 'CONFLUENCE_REQUEST_FAILED', message: 'Confluence page not found.' };
+        }
+        title = page.title;
+        sourceRef = page.id;
+        rawText = page.paragraphs.join('\n\n');
+      }
+
+      const actualBytes = utf8ByteLength(rawText);
+      if (actualBytes > MAX_RECORD_BYTES) {
+        return {
+          ok: false,
+          errorCode: 'RECORD_EXCEEDS_100KB_LIMIT',
+          message: `The record is ${actualBytes} bytes; the limit is ${MAX_RECORD_BYTES} bytes.`,
+          details: { actualBytes, maxBytes: MAX_RECORD_BYTES }
+        };
+      }
+
+      const blocks = sanitizeText(rawText)
+        .replace(/\r\n?/g, '\n')
+        .split(/\n(?:[ \t]*\n)+/)
+        .map((b) => b.trim())
+        .filter((b) => b.length > 0);
+      if (blocks.length === 0) {
+        return { ok: false, errorCode: 'EMPTY_RECORD', message: 'The record has no text to import.' };
+      }
+
+      const recordId = `rec-${Date.now().toString(36)}-${check.data.records.length + 1}`;
+      const record = buildRecordFromParagraphs(
+        issueKey,
+        recordId,
+        title || 'Ingested record',
+        custodianLabel,
+        source.type,
+        sourceRef,
+        blocks,
+        nowIso
+      );
+      const findings = scanStandalonePii(record);
+      check.data.records = [...check.data.records, record];
+      check.data.findings = [...check.data.findings, ...findings];
+      check.data.case = {
+        ...check.data.case,
+        status: check.data.case.status === 'INTAKE' ? 'GATHERING' : check.data.case.status,
+        revision: check.data.case.revision + 1,
+        records: [
+          ...check.data.case.records,
+          {
+            recordId: record.recordId,
+            title: record.title,
+            sourceType: record.sourceType,
+            sourceHash: record.sourceHash,
+            paragraphCount: record.paragraphs.length
+          }
+        ]
+      };
+      recomputeStandaloneConflicts(check.data);
+
+      const res: IngestResult = {
+        recordId: record.recordId,
+        paragraphCount: record.paragraphs.length,
+        findingsCount: findings.length,
+        activeConflicts: check.data.conflicts.filter((c) => c.status === 'ACTIVE').length,
+        view: toBundleView(check.data)
+      };
+      return { ok: true, data: res as T };
+    }
+
+    case 'rescanPii': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const recordId = String(payload.recordId ?? '');
+      const rec = check.data.records.find((r) => r.recordId === recordId);
+      if (!rec) {
+        return { ok: false, errorCode: 'RECORD_NOT_FOUND', message: 'The record is not part of this case.' };
+      }
+      const existing = check.data.findings.filter((f) => f.recordId === recordId);
+      const fresh = scanStandalonePii(rec);
+      const byKey = new Map(existing.map((f) => [`${f.paragraphId}:${f.startOffset}:${f.endOffset}:${f.piiType}`, f]));
+      const merged = fresh.map((f) => byKey.get(`${f.paragraphId}:${f.startOffset}:${f.endOffset}:${f.piiType}`) ?? f);
+      check.data.findings = [...check.data.findings.filter((f) => f.recordId !== recordId), ...merged];
+      check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'resolvePiiFinding': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const recordId = String(payload.recordId ?? '');
+      const findingId = String(payload.findingId ?? '');
+      const action = String(payload.action ?? '');
+      const finding = check.data.findings.find((f) => f.id === findingId && f.recordId === recordId);
+      if (!finding) {
+        return { ok: false, errorCode: 'FINDING_NOT_FOUND', message: 'The PII finding is not part of this record.' };
+      }
+      if (finding.status !== 'DETECTED') {
+        return { ok: false, errorCode: 'FINDING_ALREADY_RESOLVED', message: 'This PII finding was already resolved.' };
+      }
+      const quotes = collectSensitiveQuotes(check.data.redactions, check.data.findings, [finding.exactQuote]);
+
+      if (action === 'CONVERT') {
+        const rationale = String(payload.rationale ?? '').trim();
+        if (rationale.length < MIN_RATIONALE_LENGTH) {
+          return {
+            ok: false,
+            errorCode: 'RATIONALE_TOO_SHORT',
+            message: `Rationale must be at least ${MIN_RATIONALE_LENGTH} characters.`
+          };
+        }
+        if (checkClientQuoteLeak(rationale, quotes).leaked) {
+          return {
+            ok: false,
+            errorCode: 'RATIONALE_CONTAINS_QUOTE',
+            message: 'Free text must not reproduce the redacted quote.'
+          };
+        }
+        const exemptionCode = (payload.exemptionCode as ExemptionCode | undefined) ?? finding.suggestedExemptionCode;
+        const newItem: RedactionItem = {
+          id: `red-pii-${Date.now().toString(36)}-${check.data.redactions.length + 1}`,
+          issueKey,
+          recordId,
+          paragraphId: finding.paragraphId,
+          exactQuote: finding.exactQuote,
+          startOffset: finding.startOffset,
+          endOffset: finding.endOffset,
+          exemptionCode,
+          rationale,
+          source: 'PII_RADAR',
+          humanDecision: 'UPHELD',
+          proposedBy: 'officer-demo-1',
+          proposedAt: nowIso,
+          decidedBy: 'officer-demo-1',
+          decidedAt: nowIso,
+          sourceFindingId: finding.id
+        };
+        check.data.redactions = [...check.data.redactions, newItem];
+        check.data.findings = check.data.findings.map((f) =>
+          f.id === finding.id
+            ? { ...f, status: 'CONVERTED_TO_REDACTION', resolvedBy: 'officer-demo-1', resolvedAt: nowIso }
+            : f
+        );
+      } else {
+        const note = String(payload.dismissalNote ?? '').trim();
+        if (note.length < MIN_ACK_NOTE_LENGTH) {
+          return {
+            ok: false,
+            errorCode: 'ACK_NOTE_TOO_SHORT',
+            message: `Acknowledgment note must be at least ${MIN_ACK_NOTE_LENGTH} characters.`
+          };
+        }
+        if (checkClientQuoteLeak(note, quotes).leaked) {
+          return {
+            ok: false,
+            errorCode: 'RATIONALE_CONTAINS_QUOTE',
+            message: 'Free text must not reproduce the redacted quote.'
+          };
+        }
+        check.data.findings = check.data.findings.map((f) =>
+          f.id === finding.id
+            ? { ...f, status: 'DISMISSED', resolvedBy: 'officer-demo-1', resolvedAt: nowIso, dismissalNote: note }
+            : f
+        );
+      }
+      recomputeStandaloneConflicts(check.data);
+      check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'createManualRedaction': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const recordId = String(payload.recordId ?? '');
+      const paragraphId = String(payload.paragraphId ?? '');
+      const exactQuote = sanitizeText(String(payload.exactQuote ?? ''));
+      const exemptionCode = payload.exemptionCode as ExemptionCode;
+      const rationale = String(payload.rationale ?? '').trim();
+      const record = check.data.records.find((r) => r.recordId === recordId);
+      const paragraph = record?.paragraphs.find((p) => p.id === paragraphId);
+      if (!record || !paragraph) {
+        return { ok: false, errorCode: 'PARAGRAPH_NOT_FOUND', message: 'The paragraph is not part of this record.' };
+      }
+      if (exactQuote.trim().length === 0) {
+        return { ok: false, errorCode: 'EMPTY_QUOTE', message: 'Exact quote cannot be empty.' };
+      }
+      const firstIndex = paragraph.text.indexOf(exactQuote);
+      if (firstIndex === -1) {
+        return {
+          ok: false,
+          errorCode: 'NON_VERBATIM_QUOTE',
+          message: 'The quote must be copied exactly from the paragraph text.',
+          details: { paragraphId, targetParagraphText: paragraph.text }
+        };
+      }
+      const startOffset =
+        typeof payload.startOffset === 'number' &&
+        paragraph.text.slice(payload.startOffset, payload.startOffset + exactQuote.length) === exactQuote
+          ? payload.startOffset
+          : firstIndex;
+      if (rationale.length < MIN_RATIONALE_LENGTH) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_TOO_SHORT',
+          message: `Rationale must be at least ${MIN_RATIONALE_LENGTH} characters.`
+        };
+      }
+      const quotes = collectSensitiveQuotes(check.data.redactions, check.data.findings, [exactQuote]);
+      if (checkClientQuoteLeak(rationale, quotes).leaked) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_CONTAINS_QUOTE',
+          message: 'Free text must not reproduce the redacted quote.'
+        };
+      }
+      const endOffset = startOffset + exactQuote.length;
+      if (
+        check.data.redactions.some(
+          (r) =>
+            r.recordId === recordId &&
+            r.paragraphId === paragraphId &&
+            r.humanDecision === 'UPHELD' &&
+            r.startOffset === startOffset &&
+            r.endOffset === endOffset
+        )
+      ) {
+        return {
+          ok: false,
+          errorCode: 'DUPLICATE_REDACTION',
+          message: 'An upheld redaction already covers exactly this text.'
+        };
+      }
+      const item: RedactionItem = {
+        id: `red-man-${Date.now().toString(36)}-${check.data.redactions.length + 1}`,
+        issueKey,
+        recordId,
+        paragraphId,
+        exactQuote,
+        startOffset,
+        endOffset,
+        exemptionCode,
+        rationale,
+        source: 'OFFICER_MANUAL',
+        humanDecision: 'UPHELD',
+        proposedBy: 'officer-demo-1',
+        proposedAt: nowIso,
+        decidedBy: 'officer-demo-1',
+        decidedAt: nowIso
+      };
+      check.data.redactions = [...check.data.redactions, item];
+      recomputeStandaloneConflicts(check.data);
+      check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'decideRedaction': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const recordId = String(payload.recordId ?? '');
+      const redactionId = String(payload.redactionId ?? '');
+      const decision = payload.decision as 'UPHELD' | 'REJECTED';
+      const item = check.data.redactions.find((r) => r.id === redactionId && r.recordId === recordId);
+      if (!item) {
+        return { ok: false, errorCode: 'REDACTION_NOT_FOUND', message: 'The redaction is not part of this record.' };
+      }
+      const finalCode = (payload.exemptionCode as ExemptionCode | undefined) ?? item.exemptionCode;
+      const finalRationale =
+        typeof payload.rationale === 'string' ? payload.rationale.trim() : item.rationale;
+      const decisionNote =
+        typeof payload.decisionNote === 'string' && payload.decisionNote.trim().length > 0
+          ? payload.decisionNote.trim()
+          : undefined;
+      const quotes = collectSensitiveQuotes(check.data.redactions, check.data.findings, [item.exactQuote]);
+
+      if (decision === 'UPHELD') {
+        if (finalRationale.length < MIN_RATIONALE_LENGTH) {
+          return {
+            ok: false,
+            errorCode: 'RATIONALE_TOO_SHORT',
+            message: `Rationale must be at least ${MIN_RATIONALE_LENGTH} characters.`
+          };
+        }
+        if (checkClientQuoteLeak(finalRationale, quotes).leaked) {
+          return {
+            ok: false,
+            errorCode: 'RATIONALE_CONTAINS_QUOTE',
+            message: 'Free text must not reproduce the redacted quote.'
+          };
+        }
+      }
+      if (decisionNote && checkClientQuoteLeak(decisionNote, quotes).leaked) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_CONTAINS_QUOTE',
+          message: 'Free text must not reproduce the redacted quote.'
+        };
+      }
+
+      const updated: RedactionItem = {
+        ...item,
+        exemptionCode: finalCode,
+        rationale: finalRationale,
+        humanDecision: decision,
+        decidedBy: 'officer-demo-1',
+        decidedAt: nowIso
+      };
+      if (decisionNote) updated.decisionNote = decisionNote;
+      else delete updated.decisionNote;
+
+      check.data.redactions = check.data.redactions.map((r) => (r.id === item.id ? updated : r));
+      recomputeStandaloneConflicts(check.data);
+      check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'acknowledgeConflict': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const conflictId = String(payload.conflictId ?? '');
+      const note = String(payload.note ?? '').trim();
+      if (note.length < MIN_ACK_NOTE_LENGTH) {
+        return {
+          ok: false,
+          errorCode: 'ACK_NOTE_TOO_SHORT',
+          message: `Acknowledgment note must be at least ${MIN_ACK_NOTE_LENGTH} characters.`
+        };
+      }
+      const quotes = collectSensitiveQuotes(check.data.redactions, check.data.findings);
+      if (checkClientQuoteLeak(note, quotes).leaked) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_CONTAINS_QUOTE',
+          message: 'Free text must not reproduce the redacted quote.'
+        };
+      }
+      const found = check.data.conflicts.find((c) => c.id === conflictId && c.status === 'ACTIVE');
+      if (!found) {
+        return { ok: false, errorCode: 'CONFLICT_NOT_FOUND', message: 'No active precedent conflict has this id.' };
+      }
+      check.data.conflicts = check.data.conflicts.map((c) =>
+        c.id === conflictId
+          ? {
+              ...c,
+              acknowledged: true,
+              acknowledgmentNote: note,
+              acknowledgedBy: 'officer-demo-1',
+              acknowledgedAt: nowIso
+            }
+          : c
+      );
+      check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'pauseHold': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const reason = String(payload.reason ?? '').trim();
+      if (!reason) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Hold reason is required.' };
+      }
+      if (check.data.case.holds.some((h) => h.resumedOn === null)) {
+        return { ok: false, errorCode: 'HOLD_ALREADY_OPEN', message: 'A clarification hold is already open.' };
+      }
+      const quotes = collectSensitiveQuotes(check.data.redactions, check.data.findings);
+      if (checkClientQuoteLeak(reason, quotes).leaked) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_CONTAINS_QUOTE',
+          message: 'Free text must not reproduce the redacted quote.'
+        };
+      }
+      const hold: HoldInterval = {
+        id: `hold-${Date.now().toString(36)}`,
+        startedOn: today,
+        resumedOn: null,
+        reason,
+        actorAccountId: 'officer-demo-1'
+      };
+      check.data.case = {
+        ...check.data.case,
+        status: 'ON_HOLD',
+        revision: check.data.case.revision + 1,
+        holds: [...check.data.case.holds, hold]
+      };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'resumeHold': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const open = check.data.case.holds.find((h) => h.resumedOn === null);
+      if (!open) {
+        return { ok: false, errorCode: 'NO_OPEN_HOLD', message: 'There is no open clarification hold.' };
+      }
+      check.data.case = {
+        ...check.data.case,
+        status: check.data.case.status === 'ON_HOLD' ? 'REVIEWING' : check.data.case.status,
+        revision: check.data.case.revision + 1,
+        holds: check.data.case.holds.map((h) => (h.id === open.id ? { ...h, resumedOn: today } : h))
+      };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'grantExtension': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      const days = Number(payload.addedBusinessDays ?? 0);
+      const statutoryBasis = String(payload.statutoryBasis ?? '').trim();
+      if (!Number.isInteger(days) || days < 1 || days > 60) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'addedBusinessDays must be between 1 and 60.' };
+      }
+      if (statutoryBasis.length < MIN_RATIONALE_LENGTH) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PAYLOAD',
+          message: `Statutory basis must be at least ${MIN_RATIONALE_LENGTH} characters.`
+        };
+      }
+      const quotes = collectSensitiveQuotes(check.data.redactions, check.data.findings);
+      if (checkClientQuoteLeak(statutoryBasis, quotes).leaked) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_CONTAINS_QUOTE',
+          message: 'Free text must not reproduce the redacted quote.'
+        };
+      }
+      check.data.case = {
+        ...check.data.case,
+        revision: check.data.case.revision + 1,
+        extensions: [
+          ...check.data.case.extensions,
+          {
+            id: `ext-${Date.now().toString(36)}`,
+            addedBusinessDays: days,
+            statutoryBasis,
+            grantedOn: today,
+            actorAccountId: 'officer-demo-1'
+          }
+        ]
+      };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'signNoResponsiveRecords': {
+      const issueKey = String(payload.issueKey ?? '');
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0));
+      if (!check.ok) return check.res;
+      if (check.data.records.length > 0) {
+        return {
+          ok: false,
+          errorCode: 'RECORDS_ALREADY_INGESTED',
+          message: 'Responsive records are already ingested for this case.'
+        };
+      }
+      const rationale = String(payload.rationale ?? '').trim();
+      if (rationale.length < MIN_RATIONALE_LENGTH) {
+        return {
+          ok: false,
+          errorCode: 'RATIONALE_TOO_SHORT',
+          message: `Rationale must be at least ${MIN_RATIONALE_LENGTH} characters.`
+        };
+      }
+      check.data.case = {
+        ...check.data.case,
+        revision: check.data.case.revision + 1,
+        noResponsiveRecordsDetermination: {
+          signed: true,
+          rationale,
+          officerAccountId: 'officer-demo-1',
+          signedAt: nowIso
+        }
+      };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'transitionCaseStatus': {
+      const issueKey = String(payload.issueKey ?? '');
+      const to = payload.to as CaseStatus;
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision ?? 0), true);
+      if (!check.ok) return check.res;
+      const from = check.data.case.status;
+      if (from === 'READY_FOR_RELEASE' && to !== 'REVIEWING') {
+        return {
+          ok: false,
+          errorCode: 'CASE_LOCKED_FOR_RELEASE',
+          message: 'This case is locked for release. Move it back to review to make changes.'
+        };
+      }
+      const allowed =
+        ((from === 'INTAKE' || from === 'GATHERING') && to === 'REVIEWING') ||
+        (from === 'REVIEWING' && to === 'READY_FOR_RELEASE') ||
+        (from === 'READY_FOR_RELEASE' && to === 'REVIEWING');
+      if (!allowed) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_STATUS_TRANSITION',
+          message: `The case cannot move from ${from} to ${to} here.`
+        };
+      }
+      if (to === 'READY_FOR_RELEASE') {
+        const gates = evaluateStandaloneGates(check.data);
+        if (!gates.preReleasePassed) {
+          return {
+            ok: false,
+            errorCode: 'GATES_NOT_SATISFIED',
+            message: 'The case does not yet pass every pre-release gate.',
+            details: { failingGates: gates.gates.slice(0, 5).filter((g) => !g.passed).map((g) => g.id) }
+          };
+        }
+      }
+      check.data.case = {
+        ...check.data.case,
+        status: to,
+        revision: check.data.case.revision + 1
+      };
+      return { ok: true, data: toBundleView(check.data) as T };
+    }
+
+    case 'listConfluenceSpaces': {
+      if (!STANDALONE_STATE.confluence.available) {
+        return { ok: true, data: { available: false, items: [], nextCursor: null } as T };
+      }
+      return { ok: true, data: { available: true, items: STANDALONE_SPACES, nextCursor: null } as T };
+    }
+
+    case 'searchConfluencePages': {
+      if (!STANDALONE_STATE.confluence.available) {
+        return { ok: true, data: { available: false, items: [], nextCursor: null } as T };
+      }
+      const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : undefined;
+      const titleContains =
+        typeof payload.titleContains === 'string' ? payload.titleContains.trim().toLowerCase() : '';
+      const filtered = STANDALONE_PAGES.filter(
+        (p) =>
+          (!spaceId || p.spaceId === spaceId) &&
+          (!titleContains || p.title.toLowerCase().includes(titleContains))
+      ).map(({ id, title, spaceId: sid }) => ({ id, title, spaceId: sid }));
+      return { ok: true, data: { available: true, items: filtered, nextCursor: null } as T };
+    }
+
+    case 'seedRealisticDemo': {
+      return { ok: true, data: seedStandaloneCases() as T };
+    }
+
+    case 'resetDemo': {
+      let removedCases = 0;
+      let deletedIssues = 0;
+      for (const entry of STANDALONE_STATE.demoEntries) {
+        const c = STANDALONE_STATE.cases.get(entry.issueKey);
+        if (c && c.case.isDemo) {
+          STANDALONE_STATE.cases.delete(entry.issueKey);
+          removedCases += 1;
+          deletedIssues += 1;
+        }
+      }
+      STANDALONE_STATE.demoEntries = [];
+      const res: ResetResult = { removedCases, deletedIssues, archivedIssues: 0 };
+      return { ok: true, data: res as T };
+    }
+
+    default:
+      return {
+        ok: false,
+        errorCode: 'UNKNOWN_RESOLVER',
+        message: `Unknown resolver key: ${key}`
+      };
+  }
+}
