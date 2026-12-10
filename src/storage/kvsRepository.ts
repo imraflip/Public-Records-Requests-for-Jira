@@ -177,13 +177,24 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return out;
 }
 
+/**
+ * Item codes meaning "this key does not exist". The published error table says
+ * NOT_FOUND, while the live service and the SDK's own get() use KEY_NOT_FOUND;
+ * both are accepted so an absent key is never mistaken for a failed operation.
+ */
+const ABSENT_KEY_CODES: ReadonlySet<string> = new Set(['NOT_FOUND', 'KEY_NOT_FOUND']);
+
+function isAbsentKeyFailure(f: { error?: { code?: string } }): boolean {
+  return ABSENT_KEY_CODES.has(f.error?.code ?? '');
+}
+
 function partialFailure(failedKeys: ReadonlyArray<{ key: string; error?: { code?: string } }>): DomainError {
   return new DomainError('KVS_BATCH_PARTIAL_FAILURE', `${failedKeys.length} batch operations failed`, {
     failedKeys: failedKeys.map((f) => ({ key: f.key, code: f.error?.code ?? 'UNKNOWN' }))
   });
 }
 
-/** Absent keys are omitted from the result map (reported as missing or as a NOT_FOUND failure). */
+/** Absent keys are omitted from the result map (reported as missing or as an absent-key failure). */
 export async function batchGetAll<T>(keys: readonly string[]): Promise<Map<string, T>> {
   const unique = [...new Set(keys)];
   unique.forEach(assertValidKey);
@@ -191,7 +202,7 @@ export async function batchGetAll<T>(keys: readonly string[]): Promise<Map<strin
   for (const part of chunk(unique, KVS_BATCH_LIMIT)) {
     if (part.length === 0) continue;
     const res = await kvs.batchGet<T>(part.map((key) => ({ key })));
-    const realFailures = res.failedKeys.filter((f) => f.error?.code !== 'NOT_FOUND');
+    const realFailures = res.failedKeys.filter((f) => !isAbsentKeyFailure(f));
     if (realFailures.length > 0) throw partialFailure(realFailures);
     for (const s of res.successfulKeys) {
       if (s.value !== undefined && s.value !== null) out.set(s.key, s.value);
@@ -216,14 +227,14 @@ export async function batchSetAll<T>(items: ReadonlyArray<KeyValue<T>>): Promise
   }
 }
 
-/** Deleting an absent key is a no-op: a NOT_FOUND failure counts as already deleted. */
+/** Deleting an absent key is a no-op: an absent-key failure counts as already deleted. */
 export async function batchDeleteAll(keys: readonly string[]): Promise<void> {
   const unique = [...new Set(keys)];
   unique.forEach(assertValidKey);
   for (const part of chunk(unique, KVS_BATCH_LIMIT)) {
     if (part.length === 0) continue;
     const res = await kvs.batchDelete(part.map((key) => ({ key })));
-    const realFailures = res.failedKeys.filter((f) => f.error?.code !== 'NOT_FOUND');
+    const realFailures = res.failedKeys.filter((f) => !isAbsentKeyFailure(f));
     if (realFailures.length > 0) throw partialFailure(realFailures);
   }
 }

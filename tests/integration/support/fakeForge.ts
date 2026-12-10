@@ -93,9 +93,14 @@ const kvs = {
   query,
   async batchGet(items: Item[]) {
     validateBatch(items);
+    // Like the live service, an absent key is reported as a KEY_NOT_FOUND item failure.
     const successfulKeys: Array<{ key: string; value: unknown }> = [];
-    for (const { key } of items) if (store.has(key)) successfulKeys.push({ key, value: clone(store.get(key)) });
-    return { successfulKeys, failedKeys: [] };
+    const failedKeys: Array<{ key: string; error: { code: string; message: string } }> = [];
+    for (const { key } of items) {
+      if (store.has(key)) successfulKeys.push({ key, value: clone(store.get(key)) });
+      else failedKeys.push({ key, error: { code: 'KEY_NOT_FOUND', message: 'Key not found' } });
+    }
+    return { successfulKeys, failedKeys };
   },
   async batchSet(items: Array<{ key: string; value: unknown }>) {
     validateBatch(items);

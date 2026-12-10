@@ -12,6 +12,7 @@ const fake = vi.hoisted(() => {
   const faults = {
     batchFailKeys: new Set<string>(),
     missingAsNotFound: false,
+    missingCode: 'KEY_NOT_FOUND' as 'KEY_NOT_FOUND' | 'NOT_FOUND',
     transactFail: false,
     concurrentSecretWinner: null as string | null
   };
@@ -78,7 +79,7 @@ const fake = vi.hoisted(() => {
       for (const { key } of items) {
         if (faults.batchFailKeys.has(key)) failedKeys.push(failure(key));
         else if (store.has(key)) successfulKeys.push({ key, value: clone(store.get(key)) });
-        else if (faults.missingAsNotFound) failedKeys.push({ key, error: { code: 'NOT_FOUND', message: 'missing' } });
+        else if (faults.missingAsNotFound) failedKeys.push({ key, error: { code: faults.missingCode, message: 'missing' } });
       }
       return { successfulKeys, failedKeys };
     },
@@ -103,7 +104,7 @@ const fake = vi.hoisted(() => {
       const failedKeys: Array<ReturnType<typeof failure>> = [];
       for (const { key } of items) {
         if (faults.batchFailKeys.has(key)) failedKeys.push(failure(key));
-        else if (!store.has(key) && faults.missingAsNotFound) failedKeys.push({ key, error: { code: 'NOT_FOUND', message: 'missing' } });
+        else if (!store.has(key) && faults.missingAsNotFound) failedKeys.push({ key, error: { code: faults.missingCode, message: 'missing' } });
         else {
           store.delete(key);
           successfulKeys.push({ key });
@@ -161,6 +162,7 @@ const fake = vi.hoisted(() => {
     calls.transact = 0;
     faults.batchFailKeys.clear();
     faults.missingAsNotFound = false;
+    faults.missingCode = 'KEY_NOT_FOUND';
     faults.transactFail = false;
     faults.concurrentSecretWinner = null;
   };
@@ -433,15 +435,17 @@ describe('batch helpers', () => {
     expect(await codeOf(batchDeleteAll(keys))).toBe('KVS_BATCH_PARTIAL_FAILURE');
   });
 
-  it('treats NOT_FOUND batch failures as absent keys', async () => {
+  it.each(['KEY_NOT_FOUND', 'NOT_FOUND'] as const)('treats %s batch failures as absent keys', async (code) => {
     fake.faults.missingAsNotFound = true;
+    fake.faults.missingCode = code;
     await batchSetAll([{ key: keys[0]!, value: 1 }]);
     const got = await batchGetAll([keys[0]!, keys[1]!]);
     expect([...got.keys()]).toEqual([keys[0]]);
   });
 
-  it('treats NOT_FOUND delete failures as already deleted, but still rejects real failures', async () => {
+  it.each(['KEY_NOT_FOUND', 'NOT_FOUND'] as const)('treats %s delete failures as already deleted, but still rejects real failures', async (code) => {
     fake.faults.missingAsNotFound = true;
+    fake.faults.missingCode = code;
     await batchSetAll([{ key: keys[0]!, value: 1 }]);
     await batchDeleteAll([keys[0]!, keys[1]!, keys[2]!]);
     expect(fake.store.has(keys[0]!)).toBe(false);
