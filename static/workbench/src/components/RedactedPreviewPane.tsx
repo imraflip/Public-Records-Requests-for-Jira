@@ -28,6 +28,7 @@ export interface RedactedPreviewPaneProps {
   recordTitle: string | null;
   projectedRecord: ProjectedRecord | null;
   provenanceById: ReadonlyMap<string, SafeRedactionProvenance>;
+  userDisplayNames: Readonly<Record<string, string>>;
   visibleParagraphIds: ReadonlySet<string> | null;
   focusedParagraphId: string | null;
   hiddenOnNarrow: boolean;
@@ -51,6 +52,7 @@ export function RedactedPreviewPane({
   recordTitle,
   projectedRecord,
   provenanceById,
+  userDisplayNames,
   visibleParagraphIds,
   focusedParagraphId,
   hiddenOnNarrow,
@@ -250,7 +252,9 @@ export function RedactedPreviewPane({
                     </div>
                     <div className="prr-case-subtitle">
                       Source: {sourceLabel(prov.source)}
-                      {prov.decidedBy ? ` · Decided by ${prov.decidedBy}` : ''}
+                      {prov.decidedBy
+                        ? ` · Decided by ${userDisplayNames[prov.decidedBy] ?? 'an officer'}`
+                        : ''}
                       {prov.decidedAt ? ` · ${prov.decidedAt.slice(0, 19).replace('T', ' ')} UTC` : ''}
                     </div>
                     {prov.decisionNote ? (

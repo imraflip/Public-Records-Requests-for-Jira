@@ -48,9 +48,9 @@ describe('exemption catalog', () => {
 
   it('maps default PII types', () => {
     expect(getExemptionDefinition('b(4)').defaultPiiTypes).toEqual(['ACCOUNT_NUMBER']);
-    expect(getExemptionDefinition('b(6)').defaultPiiTypes).toEqual(['SSN', 'EMAIL', 'PHONE', 'STREET_ADDRESS']);
+    expect(getExemptionDefinition('b(6)').defaultPiiTypes).toEqual(['SSN', 'PAYMENT_CARD', 'EMAIL', 'PHONE', 'STREET_ADDRESS']);
     expect(defaultExemptionForPii('ACCOUNT_NUMBER')).toBe('b(4)');
-    for (const t of ['SSN', 'EMAIL', 'PHONE', 'STREET_ADDRESS'] as const) {
+    for (const t of ['SSN', 'PAYMENT_CARD', 'EMAIL', 'PHONE', 'STREET_ADDRESS'] as const) {
       expect(defaultExemptionForPii(t)).toBe('b(6)');
     }
   });

@@ -12,12 +12,138 @@ modules:
         function: resolver
       title: Public Records Compliance
       icon: resource:main;assets/prr-icon.svg
+  rovo:agent:
+    - key: prr-officer-agent
+      name: Public Records Officer
+      icon: resource:main;assets/prr-icon.svg
+      description: Reviews responsive public records, checks FOIA exemptions and cross-case precedents, and proposes verbatim redactions for human approval.
+      prompt: resource:rovo-prompt;foia-redaction-review.md
+      conversationStarters:
+        - Review this request for FOIA exemptions and PII risks
+        - Check cross-case precedents for conflicting redactions
+        - Draft a determination response and Vaughn log summary
+      actions:
+        - prr-get-case-context
+        - prr-read-record-paragraphs
+        - prr-search-precedents
+        - prr-propose-redaction
+        - prr-draft-requester-response
+  action:
+    - key: prr-get-case-context
+      name: Get Public Records Case Context
+      function: rovo-action-router
+      actionVerb: GET
+      description: Retrieves PRR case metadata, statutory clock status, record list, PII Radar summary, and current compliance gate status for a Jira issue key.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key of the Public Records Request (for example PRR-12).
+    - key: prr-read-record-paragraphs
+      name: Read Normalized Record Paragraphs
+      function: rovo-action-router
+      actionVerb: GET
+      description: Returns immutable numbered paragraphs (P-01, P-02, ...) and existing PII hits, redactions, or conflicts for a responsive record.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key of the Public Records Request.
+        recordId:
+          title: Record ID
+          type: string
+          required: true
+          description: Identifier of the ingested responsive record.
+        startParagraphIndex:
+          title: Start Paragraph Index
+          type: integer
+          required: false
+          description: Optional 0-based paragraph offset for paginating large records (defaults to 0).
+        maxParagraphs:
+          title: Max Paragraphs
+          type: integer
+          required: false
+          description: Optional maximum number of paragraphs to return per call (defaults to 40, max 100).
+    - key: prr-search-precedents
+      name: Search Cross-Case Precedents
+      function: rovo-action-router
+      actionVerb: GET
+      description: Searches prior released PRR cases for matching text fingerprints or exemption codes to identify waiver or consistency conflict risks.
+      inputs:
+        queryText:
+          title: Query Text
+          type: string
+          required: true
+          description: Quote or phrase to check against prior released public-records precedents.
+        exemptionCode:
+          title: Exemption Code
+          type: string
+          required: false
+          description: Optional statutory exemption code filter (for example b(4) or b(6)).
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: false
+          description: Optional Jira issue key to scope authorization and return active conflicts on that case.
+    - key: prr-propose-redaction
+      name: Propose Verbatim Redaction
+      function: rovo-action-router
+      actionVerb: CREATE
+      description: Submits a PENDING redaction proposal for human officer review using an exact verbatim substring from a numbered paragraph and a valid statutory exemption code.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key of the Public Records Request.
+        recordId:
+          title: Record ID
+          type: string
+          required: true
+          description: Identifier of the responsive record.
+        paragraphId:
+          title: Paragraph ID
+          type: string
+          required: true
+          description: Immutable paragraph identifier (for example P-01).
+        exactQuote:
+          title: Exact Verbatim Quote
+          type: string
+          required: true
+          description: Exact character-for-character substring present in the target paragraph.
+        exemptionCode:
+          title: Statutory Exemption Code
+          type: string
+          required: true
+          description: Valid exemption code from the FOIA catalog (for example b(4), b(5), b(6)).
+        rationale:
+          title: Legal Harm Rationale
+          type: string
+          required: true
+          description: Concise explanation of foreseeable statutory harm supporting the proposed exemption without repeating the quote.
+    - key: prr-draft-requester-response
+      name: Draft Requester Determination Response
+      function: rovo-action-router
+      actionVerb: GET
+      description: Generates a read-only non-binding draft determination letter and Vaughn exemption summary from upheld redactions without altering any case state.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key of the Public Records Request.
   function:
     - key: resolver
       handler: index.handler
+    - key: rovo-action-router
+      handler: rovo/router.handler
 resources:
   - key: main
     path: static/workbench/dist
+  - key: rovo-prompt
+    path: prompts
 app:
   runtime:
     name: nodejs24.x

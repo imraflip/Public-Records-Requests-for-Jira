@@ -15,10 +15,11 @@ interface Candidate {
 /** Lower value wins ties after length and start offset. */
 const TYPE_PRIORITY: Readonly<Record<PiiType, number>> = Object.freeze({
   SSN: 0,
-  ACCOUNT_NUMBER: 1,
-  EMAIL: 2,
-  PHONE: 3,
-  STREET_ADDRESS: 4
+  PAYMENT_CARD: 1,
+  ACCOUNT_NUMBER: 2,
+  EMAIL: 3,
+  PHONE: 4,
+  STREET_ADDRESS: 5
 });
 
 const MIN_ACCOUNT_IDENTIFIER_DIGITS = 4;
@@ -43,12 +44,13 @@ function buildPatterns(): {
     phone: /(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}\b/g,
     street:
       /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace)\.?(?:\s*(?:#|Apt|Suite|Ste|Unit)\s*[A-Za-z0-9-]+)?\b/gi,
-    // Same language as `Label\s*(?:#|No\.?|Number)?\s*[:#-]?\s*ID`, but each optional
-    // delimiter owns the whitespace before it, so a long whitespace run after a label is
-    // walked in linear time instead of being split three ways (cubic backtracking).
-    // The trailing identifier is captured so the finding covers only that token, never the label.
+    // Anchored account/card identifiers. Each optional delimiter owns the whitespace before
+    // it to stay linear-time. Requiring at least one digit in the standard identifier (and
+    // restarting after the anchor on any rejected match) prevents compound labels such as
+    // "bank account number 000123456789" or "member account # 8842-9910" from swallowing the
+    // second anchor word. "Card ending [in] NNNN" also captures 4+ digit card suffixes.
     accountAnchored:
-      /(?:Account|Acct|Routing|Policy|Card|Member|Bank)(?:\s*(?:#|No\.?|Number))?(?:\s*[:#-])?\s*([A-Z0-9][A-Z0-9-]{5,19})\b/gi,
+      /(Account|Acct|Routing|Policy|Card|Member|Bank)(?:\s+Ending(?:\s+in)?(?:\s*[:#-])?\s*([A-Z0-9][A-Z0-9-]{3,19})|(?:\s*(?:#|No\.?|Number))?(?:\s*[:#-])?\s*(?=[A-Z0-9-]{0,19}\d)([A-Z0-9][A-Z0-9-]{5,19}))\b/gi,
     card: /\b(?:\d[ -]?){12,18}\d\b/g
   };
 }
@@ -123,12 +125,17 @@ function collectCandidates(text: string): Candidate[] {
   }
   for (const m of emailMatches(text, p.email)) out.push({ piiType: 'EMAIL', ...m });
 
-  for (const m of text.matchAll(p.accountAnchored)) {
-    const identifier = m[1];
-    if (identifier === undefined) continue;
-    if (countDigits(identifier) < MIN_ACCOUNT_IDENTIFIER_DIGITS) continue;
-    const end = m.index + m[0].length;
-    out.push({ piiType: 'ACCOUNT_NUMBER', start: end - identifier.length, end });
+  let accMatch = p.accountAnchored.exec(text);
+  while (accMatch !== null) {
+    const anchor = accMatch[1] ?? '';
+    const identifier = accMatch[2] ?? accMatch[3];
+    if (identifier === undefined || countDigits(identifier) < MIN_ACCOUNT_IDENTIFIER_DIGITS) {
+      p.accountAnchored.lastIndex = accMatch.index + Math.max(1, anchor.length);
+    } else {
+      const end = accMatch.index + accMatch[0].length;
+      out.push({ piiType: 'ACCOUNT_NUMBER', start: end - identifier.length, end });
+    }
+    accMatch = p.accountAnchored.exec(text);
   }
 
   for (const m of text.matchAll(p.card)) {
@@ -136,7 +143,7 @@ function collectCandidates(text: string): Candidate[] {
     const digits = m[0].replace(nonDigit, '');
     if (digits.length < CARD_MIN_DIGITS || digits.length > CARD_MAX_DIGITS) continue;
     if (!luhnValid(digits)) continue;
-    out.push({ piiType: 'ACCOUNT_NUMBER', start: m.index, end: m.index + m[0].length });
+    out.push({ piiType: 'PAYMENT_CARD', start: m.index, end: m.index + m[0].length });
   }
   return out;
 }

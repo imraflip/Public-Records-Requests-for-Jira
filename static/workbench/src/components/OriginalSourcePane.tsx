@@ -32,6 +32,7 @@ export interface OriginalSourcePaneProps {
   recordFindings: readonly PiiFinding[];
   recordRedactions: readonly RedactionItem[];
   recordConflicts: readonly PrecedentConflict[];
+  userDisplayNames: Readonly<Record<string, string>>;
   visibleParagraphIds: ReadonlySet<string> | null;
   focusedParagraphId: string | null;
   readOnly: boolean;
@@ -99,6 +100,8 @@ function defaultRationaleForPii(piiType: PiiFinding['piiType']): string {
   switch (piiType) {
     case 'SSN':
       return 'Personal taxpayer identifier withheld to prevent unwarranted invasion of personal privacy.';
+    case 'PAYMENT_CARD':
+      return 'Personal payment card number withheld to prevent unwarranted invasion of personal privacy.';
     case 'EMAIL':
       return 'Personal email address withheld to protect individual privacy interests.';
     case 'PHONE':
@@ -110,12 +113,21 @@ function defaultRationaleForPii(piiType: PiiFinding['piiType']): string {
   }
 }
 
+function formatOfficerName(
+  accountId: string | undefined,
+  userDisplayNames: Readonly<Record<string, string>>
+): string {
+  if (!accountId) return 'an officer';
+  return userDisplayNames[accountId] ?? 'an officer';
+}
+
 export function OriginalSourcePane({
   record,
   allCaseRedactions,
   recordFindings,
   recordRedactions,
   recordConflicts,
+  userDisplayNames,
   visibleParagraphIds,
   focusedParagraphId,
   readOnly,
@@ -285,7 +297,7 @@ export function OriginalSourcePane({
         </h2>
         <span className="prr-pane-meta">
           {record
-            ? `${record.paragraphs.length} immutable paragraphs · Select text to redact`
+            ? `${record.paragraphs.length} immutable ${record.paragraphs.length === 1 ? 'paragraph' : 'paragraphs'} · Select text to redact`
             : 'No record selected'}
         </span>
       </div>
@@ -310,6 +322,10 @@ export function OriginalSourcePane({
             {record.custodianLabel ? <span>Custodian: {record.custodianLabel}</span> : null}
             <span className="prr-mono">{record.byteLength.toLocaleString()} bytes</span>
           </div>
+          <div className="prr-field-hint" data-testid="pii-manual-names-hint">
+            PII Radar scans structured identifiers (SSN, payment card, email, phone, street address,
+            account number). Personal names require manual review.
+          </div>
 
           {record.paragraphs
             .filter((p) => visibleParagraphIds === null || visibleParagraphIds.has(p.id))
@@ -317,6 +333,9 @@ export function OriginalSourcePane({
               const pUpheld = upheldByParagraph.get(paragraph.id) ?? [];
               const pFindings = recordFindings.filter(
                 (f) => f.paragraphId === paragraph.id && f.status === 'DETECTED'
+              );
+              const pCoveredFindings = recordFindings.filter(
+                (f) => f.paragraphId === paragraph.id && f.status === 'COVERED_BY_REDACTION'
               );
               const pPending = recordRedactions.filter(
                 (r) => r.paragraphId === paragraph.id && r.humanDecision === 'PENDING'
@@ -493,7 +512,8 @@ export function OriginalSourcePane({
 
                         {conflict.acknowledged && conflict.acknowledgmentNote ? (
                           <div className="prr-case-subtitle">
-                            Acknowledged by {conflict.acknowledgedBy ?? 'officer'}:{' '}
+                            Acknowledged by{' '}
+                            {formatOfficerName(conflict.acknowledgedBy, userDisplayNames)}:{' '}
                             {conflict.acknowledgmentNote}
                           </div>
                         ) : null}
@@ -770,10 +790,36 @@ export function OriginalSourcePane({
 
                   {/* Action Tray for PII Hits, Pending Rovo Proposals, Upheld & Rejected Redactions */}
                   {pFindings.length > 0 ||
+                  pCoveredFindings.length > 0 ||
                   pPending.length > 0 ||
                   pUpheldItems.length > 0 ||
                   pRejectedItems.length > 0 ? (
                     <div className="prr-action-tray">
+                      {/* Auto-resolved PII hits covered by an upheld redaction */}
+                      {pCoveredFindings.map((finding) => (
+                        <div
+                          key={finding.id}
+                          className="prr-item-row"
+                          data-testid="pii-covered-row"
+                          style={{
+                            background: 'var(--ds-surface-sunken, #f7f8f9)',
+                            border: '1px solid var(--ds-border, #091e4224)'
+                          }}
+                        >
+                          <div className="prr-item-row-head">
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <PrrIcon name="status-verified" label="Covered by upheld redaction" />
+                              <span className="prr-lozenge prr-lozenge-success prr-mono">
+                                PII · {finding.piiType}
+                              </span>
+                              <span className="prr-case-subtitle">
+                                Covered by upheld redaction
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+
                       {/* Layer 1: Deterministic PII Radar Hits */}
                       {pFindings.map((finding) => {
                         const isOpen = piiDraft?.findingId === finding.id;

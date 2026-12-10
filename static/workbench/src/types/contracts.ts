@@ -26,11 +26,11 @@ export type ExemptionCode =
 
 export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE';
 
-export type PiiType = 'SSN' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
-export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED';
+export type PiiType = 'SSN' | 'PAYMENT_CARD' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
+export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED' | 'COVERED_BY_REDACTION';
 
 export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT';
-export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED';
+export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED' | 'SUPERSEDED';
 
 export type ConflictType = 'WAIVER_WARNING' | 'CONSISTENCY_CONFLICT';
 export type ClockStatus = 'ON_TRACK' | 'DUE_SOON' | 'OVERDUE' | 'ON_HOLD' | 'COMPLETED';
@@ -85,7 +85,7 @@ export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
     code: 'b(6)',
     title: 'Personal Privacy',
     scope: 'Personnel/medical/similar files whose disclosure invades personal privacy',
-    defaultPiiTypes: ['SSN', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
+    defaultPiiTypes: ['SSN', 'PAYMENT_CARD', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
   },
   {
     code: 'b(7)(A)',
@@ -170,6 +170,8 @@ export interface PiiFinding {
   resolvedBy?: string;
   resolvedAt?: string;
   dismissalNote?: string;
+  coveredByRedactionId?: string;
+  resolutionNote?: string;
 }
 
 export interface RedactionItem {
@@ -190,6 +192,7 @@ export interface RedactionItem {
   decidedAt?: string;
   decisionNote?: string;
   sourceFindingId?: string;
+  supersededByRedactionId?: string;
 }
 
 export interface HoldInterval {
@@ -349,7 +352,8 @@ export interface ConfluenceListing<T> {
 
 export interface WorkspaceBootstrap {
   projectKey: string | null;
-  currentUser: { accountId: string; timeZone: string | null };
+  currentUser: { accountId: string; displayName: string | null; timeZone: string | null };
+  permissions: { canEdit: boolean; canCreate: boolean };
   confluence: ConfluenceAvailability;
   cases: CaseSummaryView[];
   demo: { seeded: boolean; entries: Array<{ demoSeedId: string; issueKey: string }> };

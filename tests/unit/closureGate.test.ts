@@ -237,6 +237,18 @@ describe('evaluateClosureGates', () => {
     expect(gate(evaluateClosureGates(resolvedOnly, HASH_KEY), 'CONFLICTS_ACKNOWLEDGED').passed).toBe(true);
   });
 
+  it('treats COVERED_BY_REDACTION findings and SUPERSEDED proposals as resolved for gates 2 and 3', () => {
+    const b: CaseBundle = {
+      ...cleanUnsealed(),
+      findings: [finding('pii-covered', 'COVERED_BY_REDACTION')],
+      redactions: [redaction('red-upheld', 'UPHELD'), redaction('red-superseded', 'SUPERSEDED')]
+    };
+    const evaluation = evaluateClosureGates(b, HASH_KEY);
+    expect(gate(evaluation, 'PII_RADAR_RESOLVED')).toMatchObject({ passed: true, blockingCount: 0 });
+    expect(gate(evaluation, 'PROPOSALS_DECIDED')).toMatchObject({ passed: true, blockingCount: 0 });
+    expect(evaluation.preReleasePassed).toBe(true);
+  });
+
   it('lists every failing reason in gate order', () => {
     const b: CaseBundle = {
       ...cleanUnsealed(),

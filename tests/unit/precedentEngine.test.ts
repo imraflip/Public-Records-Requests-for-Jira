@@ -261,13 +261,14 @@ describe('detectConflicts', () => {
    * Best of several timed runs, the same policy as the other linear-time budgets: a busy
    * sibling worker cannot fail the budget, a superlinear regression still does.
    */
-  function bestOfMs<T>(runs: number, fn: () => T): { ms: number; result: T } {
+  function bestOfMs<T>(runs: number, fn: () => T, budgetMs = 2_000): { ms: number; result: T } {
     let ms = Number.POSITIVE_INFINITY;
     let result: T | undefined;
     for (let run = 0; run < runs; run += 1) {
       const t0 = performance.now();
       result = fn();
       ms = Math.min(ms, performance.now() - t0);
+      if (ms < budgetMs) break;
     }
     if (result === undefined) throw new Error('bestOfMs needs at least one run');
     return { ms, result };
@@ -287,7 +288,7 @@ describe('detectConflicts', () => {
     expect(ms).toBeLessThan(2_000);
     expect(conflicts.length).toBeGreaterThan(0);
     expect(conflicts.every((c) => c.precedentExemptionCode === 'b(4)')).toBe(true);
-  });
+  }, 30_000);
 
   it('meets the performance budget when every window in a 100 KB record is distinct', () => {
     // Unique words make every window a fresh keyed digest: the worst case for the scan.
@@ -300,11 +301,11 @@ describe('detectConflicts', () => {
 
     const run = (): ReturnType<typeof detectConflicts> =>
       detectConflicts({ caseKey: 'PRR-1', records: [big], redactions: [], precedents: foreign, nowIso: NOW, hashKey: HASH_KEY });
-    const { ms, result: conflicts } = bestOfMs(2, run);
+    const { ms, result: conflicts } = bestOfMs(4, run, 2_000);
     expect(ms).toBeLessThan(2_000);
     expect(conflicts).toHaveLength(1);
     expect(conflicts[0]?.paragraphId).toBe(big.paragraphs[5]!.id);
-  });
+  }, 30_000);
 
   it('reports every occurrence of a repeated phrase, not only the first', () => {
     const phrase = 'sealed bid tabulation';

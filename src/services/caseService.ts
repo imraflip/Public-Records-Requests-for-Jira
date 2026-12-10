@@ -30,7 +30,7 @@ import {
 } from '../domain/exemptions';
 import { sha256Hex } from '../domain/normalizer';
 import { acknowledgeConflict as acknowledgeConflictEntry, detectConflicts, mergeConflictLedger } from '../domain/precedentEngine';
-import { verifyVerbatimQuote } from '../domain/redactionEngine';
+import { reconcileCoveredSpan, reopenUncoveredSpan, verifyVerbatimQuote } from '../domain/redactionEngine';
 import {
   type BundleRevisions,
   getCase,
@@ -50,7 +50,9 @@ import {
   executeTransition,
   getIssueBasics,
   getMyPermissions,
+  getMyProfile,
   getMyTimeZone,
+  getUserDisplayNames,
   listTransitions,
   type IssueTransition
 } from '../integrations/jiraClient';
@@ -445,7 +447,7 @@ export function recomputeConflicts(input: {
 /** Quotes that free text must never reproduce: live redactions, unresolved-or-converted findings, plus extras. */
 export function sensitiveQuotes(bundle: Pick<CaseBundle, 'redactions' | 'findings'>, extra: readonly string[] = []): string[] {
   return [
-    ...bundle.redactions.filter((r) => r.humanDecision !== 'REJECTED').map((r) => r.exactQuote),
+    ...bundle.redactions.filter((r) => r.humanDecision === 'UPHELD' || r.humanDecision === 'PENDING').map((r) => r.exactQuote),
     ...bundle.findings.filter((f) => f.status !== 'DISMISSED').map((f) => f.exactQuote),
     ...extra
   ];
@@ -713,7 +715,8 @@ function issueNumber(issueKey: string): number {
 
 export interface WorkspaceBootstrap {
   projectKey: string | null;
-  currentUser: { accountId: string; timeZone: string | null };
+  currentUser: { accountId: string; displayName: string | null; timeZone: string | null };
+  permissions: { canEdit: boolean; canCreate: boolean };
   confluence: ConfluenceAvailability;
   cases: CaseSummaryView[];
   demo: { seeded: boolean; entries: Array<{ demoSeedId: string; issueKey: string }> };
@@ -723,9 +726,14 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
   payloadObject(raw ?? {});
   const projectKey = actor.projectKey;
   const cases: CaseSummaryView[] = [];
+  let canEdit = false;
+  let canCreate = false;
   if (projectKey !== null) {
     requireProjectKey(actor);
-    await authorizeProject(projectKey, [PERMISSION_BROWSE]);
+    const perms = await getMyPermissions({ projectKey }, [PERMISSION_BROWSE, PERMISSION_EDIT, PERMISSION_CREATE]);
+    if (perms[PERMISSION_BROWSE] !== true) throw denied();
+    canEdit = perms[PERMISSION_EDIT] === true;
+    canCreate = perms[PERMISSION_CREATE] === true;
     const prefix = `${projectKey}-`;
     const tracked = (await listCases())
       .filter((c) => c.issueKey.slice(0, prefix.length) === prefix)
@@ -740,13 +748,35 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
   }
   const index = await getDemoIndex();
   const entries = index?.entries ?? [];
+  const profile = await getMyProfile();
   return {
     projectKey,
-    currentUser: { accountId: actor.accountId, timeZone: await getMyTimeZone() },
+    currentUser: { accountId: actor.accountId, displayName: profile.displayName, timeZone: profile.timeZone },
+    permissions: { canEdit, canCreate },
     confluence: await detectConfluenceAvailability(),
     cases,
     demo: { seeded: entries.length > 0, entries }
   };
+}
+
+const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9:._-]{1,128}$/;
+const MAX_DISPLAY_NAME_LOOKUPS = 25;
+
+export async function resolveUserDisplayNames(_actor: ActorContext, raw: unknown): Promise<{ users: Record<string, string> }> {
+  const p = payloadObject(raw ?? {});
+  const idsRaw = p.accountIds;
+  if (!Array.isArray(idsRaw) || idsRaw.length > MAX_DISPLAY_NAME_LOOKUPS) {
+    throw invalidPayload('accountIds', `expected an array of at most ${MAX_DISPLAY_NAME_LOOKUPS} account IDs`);
+  }
+  const accountIds: string[] = [];
+  for (let i = 0; i < idsRaw.length; i += 1) {
+    const v = idsRaw[i];
+    if (typeof v !== 'string' || !ACCOUNT_ID_PATTERN.test(v)) {
+      throw invalidPayload(`accountIds[${i}]`, 'malformed accountId');
+    }
+    accountIds.push(v);
+  }
+  return { users: await getUserDisplayNames(accountIds) };
 }
 
 export async function getCaseBundle(actor: ActorContext, raw: unknown): Promise<CaseBundleView> {
@@ -795,7 +825,7 @@ export async function resolvePiiFinding(actor: ActorContext, raw: unknown): Prom
     if (finding.status !== 'DETECTED') throw new ServiceError('FINDING_ALREADY_RESOLVED', 'This PII finding was already resolved.');
     const quotes = sensitiveQuotes(ctx.bundle, [finding.exactQuote]);
 
-    let nextFinding: PiiFinding;
+    let nextFindingsForRecord: PiiFinding[];
     let redactions: RedactionItem[] | undefined;
     if (action === 'CONVERT') {
       const paragraph = findParagraph(record, finding.paragraphId);
@@ -830,13 +860,24 @@ export async function resolvePiiFinding(actor: ActorContext, raw: unknown): Prom
         decidedAt: actor.nowIso,
         sourceFindingId: finding.id
       };
-      redactions = [...itemsForRecord(ctx.bundle.redactions, recordId), item];
-      nextFinding = { ...finding, status: 'CONVERTED_TO_REDACTION', resolvedBy: actor.accountId, resolvedAt: actor.nowIso };
+      const convertedFinding: PiiFinding = { ...finding, status: 'CONVERTED_TO_REDACTION', resolvedBy: actor.accountId, resolvedAt: actor.nowIso };
+      const baseFindings = replaceInList(itemsForRecord(ctx.bundle.findings, recordId), (f) => f.id === finding.id, convertedFinding);
+      const baseRedactions = [...itemsForRecord(ctx.bundle.redactions, recordId), item];
+      const reconciled = reconcileCoveredSpan({
+        upheld: item,
+        findingsForRecord: baseFindings,
+        redactionsForRecord: baseRedactions,
+        actorAccountId: actor.accountId,
+        nowIso: actor.nowIso
+      });
+      nextFindingsForRecord = reconciled.findings;
+      redactions = reconciled.redactions;
     } else {
       const note = dismissalNote ?? '';
       validateAcknowledgmentNote(note);
       assertNoQuoteLeak(note, quotes);
-      nextFinding = { ...finding, status: 'DISMISSED', resolvedBy: actor.accountId, resolvedAt: actor.nowIso, dismissalNote: note };
+      const nextFinding: PiiFinding = { ...finding, status: 'DISMISSED', resolvedBy: actor.accountId, resolvedAt: actor.nowIso, dismissalNote: note };
+      nextFindingsForRecord = replaceInList(itemsForRecord(ctx.bundle.findings, recordId), (f) => f.id === finding.id, nextFinding);
     }
 
     const allRedactions =
@@ -844,7 +885,7 @@ export async function resolvePiiFinding(actor: ActorContext, raw: unknown): Prom
     const conflicts = await conflictsAfter(ctx, actor, allRedactions);
     const changes: CaseChanges = {
       nextCase: ctx.bundle.case,
-      findings: new Map([[recordId, replaceInList(itemsForRecord(ctx.bundle.findings, recordId), (f) => f.id === finding.id, nextFinding)]])
+      findings: new Map([[recordId, nextFindingsForRecord]])
     };
     if (redactions !== undefined) changes.redactions = new Map([[recordId, redactions]]);
     if (conflicts !== undefined) changes.conflicts = conflicts;
@@ -917,9 +958,20 @@ export async function createManualRedaction(actor: ActorContext, raw: unknown): 
       decidedBy: actor.accountId,
       decidedAt: actor.nowIso
     };
-    const next = [...existing, item];
-    const conflicts = await conflictsAfter(ctx, actor, [...ctx.bundle.redactions.filter((r) => r.recordId !== recordId), ...next]);
-    const changes: CaseChanges = { nextCase: ctx.bundle.case, redactions: new Map([[recordId, next]]) };
+    const baseRedactions = [...existing, item];
+    const reconciled = reconcileCoveredSpan({
+      upheld: item,
+      findingsForRecord: itemsForRecord(ctx.bundle.findings, recordId),
+      redactionsForRecord: baseRedactions,
+      actorAccountId: actor.accountId,
+      nowIso: actor.nowIso
+    });
+    const conflicts = await conflictsAfter(ctx, actor, [
+      ...ctx.bundle.redactions.filter((r) => r.recordId !== recordId),
+      ...reconciled.redactions
+    ]);
+    const changes: CaseChanges = { nextCase: ctx.bundle.case, redactions: new Map([[recordId, reconciled.redactions]]) };
+    if (reconciled.findingsChanged) changes.findings = new Map([[recordId, reconciled.findings]]);
     if (conflicts !== undefined) changes.conflicts = conflicts;
     return changes;
   });
@@ -928,7 +980,8 @@ export async function createManualRedaction(actor: ActorContext, raw: unknown): 
 const ALLOWED_DECISIONS: Readonly<Record<RedactionItem['humanDecision'], readonly RedactionItem['humanDecision'][]>> = Object.freeze({
   PENDING: Object.freeze(['UPHELD', 'REJECTED'] as const),
   UPHELD: Object.freeze(['REJECTED'] as const),
-  REJECTED: Object.freeze(['UPHELD'] as const)
+  REJECTED: Object.freeze(['UPHELD'] as const),
+  SUPERSEDED: Object.freeze([] as const)
 });
 
 /** The only path that turns a redaction's human decision into a final value. */
@@ -974,9 +1027,36 @@ export async function decideRedaction(actor: ActorContext, raw: unknown): Promis
     if (decisionNote !== undefined) decided.decisionNote = decisionNote;
     else delete decided.decisionNote;
 
-    const next = replaceInList(itemsForRecord(ctx.bundle.redactions, recordId), (r) => r.id === item.id, decided);
-    const conflicts = await conflictsAfter(ctx, actor, [...ctx.bundle.redactions.filter((r) => r.recordId !== recordId), ...next]);
-    const changes: CaseChanges = { nextCase: ctx.bundle.case, redactions: new Map([[recordId, next]]) };
+    const baseRedactions = replaceInList(itemsForRecord(ctx.bundle.redactions, recordId), (r) => r.id === item.id, decided);
+    let nextRedactions = baseRedactions;
+    let nextFindings: PiiFinding[] | undefined;
+    if (decision === 'UPHELD') {
+      const reconciled = reconcileCoveredSpan({
+        upheld: decided,
+        findingsForRecord: itemsForRecord(ctx.bundle.findings, recordId),
+        redactionsForRecord: baseRedactions,
+        actorAccountId: actor.accountId,
+        nowIso: actor.nowIso
+      });
+      nextRedactions = reconciled.redactions;
+      if (reconciled.findingsChanged) nextFindings = reconciled.findings;
+    } else if (item.humanDecision === 'UPHELD' && decision === 'REJECTED') {
+      const reopened = reopenUncoveredSpan({
+        rejected: decided,
+        findingsForRecord: itemsForRecord(ctx.bundle.findings, recordId),
+        redactionsForRecord: baseRedactions,
+        actorAccountId: actor.accountId,
+        nowIso: actor.nowIso
+      });
+      nextRedactions = reopened.redactions;
+      if (reopened.findingsChanged) nextFindings = reopened.findings;
+    }
+    const conflicts = await conflictsAfter(ctx, actor, [
+      ...ctx.bundle.redactions.filter((r) => r.recordId !== recordId),
+      ...nextRedactions
+    ]);
+    const changes: CaseChanges = { nextCase: ctx.bundle.case, redactions: new Map([[recordId, nextRedactions]]) };
+    if (nextFindings !== undefined) changes.findings = new Map([[recordId, nextFindings]]);
     if (conflicts !== undefined) changes.conflicts = conflicts;
     return changes;
   });

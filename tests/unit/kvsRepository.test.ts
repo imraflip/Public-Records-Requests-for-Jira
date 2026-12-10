@@ -251,7 +251,12 @@ function makeCase(issueKey: string, overrides: Partial<PrrCase> = {}): PrrCase {
   };
 }
 
-function makeRecord(issueKey: string, recordId: string, text = 'SSN 412-55-8192 on file.\n\nPublic paragraph.'): ResponsiveRecord {
+function makeRecord(
+  issueKey: string,
+  recordId: string,
+  text = 'SSN 412-55-8192 on file.\n\nPublic paragraph.',
+  importedAt = '2025-03-03T00:00:00Z'
+): ResponsiveRecord {
   const res = normalizeRecord({
     recordId,
     issueKey,
@@ -259,7 +264,7 @@ function makeRecord(issueKey: string, recordId: string, text = 'SSN 412-55-8192 
     title: 'Memo',
     sourceType: 'STRUCTURED_PASTE',
     sourceRef: recordId,
-    importedAt: '2025-03-03T00:00:00Z',
+    importedAt,
     importedBy: 'acct'
   });
   if (!res.ok) throw new Error('normalize failed');
@@ -655,6 +660,29 @@ describe('loadCaseBundle', () => {
 
   it('returns null for unknown cases', async () => {
     expect(await loadCaseBundle('PRR-999')).toBeNull();
+  });
+
+  it('orders records by ingestion time (importedAt) with recordId as tie-break', async () => {
+    const firstIngested = makeRecord('PRR-2', 'rec-zzzz', 'First memo.', '2025-03-01T09:00:00Z');
+    const secondIngested = makeRecord('PRR-2', 'rec-aaaa', 'Second memo.', '2025-03-02T09:00:00Z');
+    const tieB = makeRecord('PRR-2', 'rec-mmmm', 'Tie B.', '2025-03-02T09:00:00Z');
+    await putCase(
+      makeCase('PRR-2', {
+        records: [firstIngested, secondIngested, tieB].map((r) => ({
+          recordId: r.recordId,
+          title: r.title,
+          sourceType: r.sourceType,
+          sourceHash: r.sourceHash,
+          paragraphCount: r.paragraphs.length
+        }))
+      }),
+      null
+    );
+    await putRecordOnce(firstIngested);
+    await putRecordOnce(secondIngested);
+    await putRecordOnce(tieB);
+    const loaded = await loadCaseBundle('PRR-2');
+    expect(loaded?.bundle.records.map((r) => r.recordId)).toEqual(['rec-zzzz', 'rec-aaaa', 'rec-mmmm']);
   });
 
   it('includes records summarized on the case that the prefix scan has not surfaced yet', async () => {

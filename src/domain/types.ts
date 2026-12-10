@@ -101,8 +101,8 @@ export interface RecordSummary {
 // PII Radar
 // ---------------------------------------------------------------------------
 
-export type PiiType = 'SSN' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
-export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED';
+export type PiiType = 'SSN' | 'PAYMENT_CARD' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
+export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED' | 'COVERED_BY_REDACTION';
 
 export interface PiiFinding {
   id: string;
@@ -117,6 +117,8 @@ export interface PiiFinding {
   resolvedBy?: string;
   resolvedAt?: string;
   dismissalNote?: string;
+  coveredByRedactionId?: string;
+  resolutionNote?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +126,7 @@ export interface PiiFinding {
 // ---------------------------------------------------------------------------
 
 export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT';
-export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED';
+export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED' | 'SUPERSEDED';
 
 export interface RedactionItem {
   id: string;
@@ -144,6 +146,7 @@ export interface RedactionItem {
   decidedAt?: string;
   decisionNote?: string;
   sourceFindingId?: string;
+  supersededByRedactionId?: string;
 }
 
 // ---------------------------------------------------------------------------

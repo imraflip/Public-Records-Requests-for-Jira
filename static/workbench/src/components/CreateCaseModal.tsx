@@ -182,7 +182,7 @@ export function CreateCaseModal({
             <div className="prr-two-col">
               <div className="prr-field">
                 <label className="prr-field-label" htmlFor="prr-case-received">
-                  Received Date (YYYY-MM-DD, blank = today)
+                  Received Date (optional, defaults to today)
                 </label>
                 <input
                   id="prr-case-received"

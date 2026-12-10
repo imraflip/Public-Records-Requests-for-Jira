@@ -15,6 +15,7 @@ import {
   pauseHold,
   ping,
   resolvePiiFinding,
+  resolveUserDisplayNames,
   resumeHold,
   signNoResponsiveRecords,
   simulateClosureGate,
@@ -33,6 +34,7 @@ type ServiceFn = (actor: ActorContext, payload: unknown) => unknown;
 const SERVICES: Readonly<Record<string, ServiceFn>> = Object.freeze({
   ping: () => ping(),
   getWorkspaceBootstrap,
+  resolveUserDisplayNames,
   createCase,
   getCaseBundle,
   getCaseSummary,

@@ -70,14 +70,62 @@ describe('PII Radar detection', () => {
     assertSliceInvariant(findings, text);
   });
 
-  it('detects Luhn-valid cards and rejects Luhn-invalid ones', () => {
+  it('detects Luhn-valid payment cards as PAYMENT_CARD (b(6)) and rejects Luhn-invalid ones', () => {
     expect(luhnValid('4111111111111111')).toBe(true);
     expect(luhnValid('4111111111111112')).toBe(false);
     const valid = scan('Fee paid with 4111 1111 1111 1111 yesterday.');
     expect(valid).toHaveLength(1);
-    expect(valid[0]).toMatchObject({ piiType: 'ACCOUNT_NUMBER', exactQuote: '4111 1111 1111 1111' });
+    expect(valid[0]).toMatchObject({
+      piiType: 'PAYMENT_CARD',
+      exactQuote: '4111 1111 1111 1111',
+      suggestedExemptionCode: 'b(6)'
+    });
     expect(scan('Fee paid with 4111 1111 1111 1112 yesterday.')).toEqual([]);
-    expect(scan('Ref 5500-0000-0000-0004 noted.')[0]?.exactQuote).toBe('5500-0000-0000-0004');
+    const dashed = scan('Ref 5500-0000-0000-0004 noted.');
+    expect(dashed[0]).toMatchObject({
+      piiType: 'PAYMENT_CARD',
+      exactQuote: '5500-0000-0000-0004',
+      suggestedExemptionCode: 'b(6)'
+    });
+  });
+
+  it('detects compound anchored account labels without swallowing adjacent anchor words', () => {
+    const bankAccount = scan('Refund goes to bank account number 000123456789 promptly.');
+    expect(bankAccount).toHaveLength(1);
+    expect(bankAccount[0]).toMatchObject({
+      piiType: 'ACCOUNT_NUMBER',
+      exactQuote: '000123456789',
+      suggestedExemptionCode: 'b(4)'
+    });
+    assertSliceInvariant(bankAccount, 'Refund goes to bank account number 000123456789 promptly.');
+
+    const memberAccount = scan('Please credit member account # 8842-9910-4421 today.');
+    expect(memberAccount).toHaveLength(1);
+    expect(memberAccount[0]).toMatchObject({
+      piiType: 'ACCOUNT_NUMBER',
+      exactQuote: '8842-9910-4421',
+      suggestedExemptionCode: 'b(4)'
+    });
+    assertSliceInvariant(memberAccount, 'Please credit member account # 8842-9910-4421 today.');
+
+    const cardEnding4 = scan('Payment received on card ending 4821 yesterday.');
+    expect(cardEnding4).toHaveLength(1);
+    expect(cardEnding4[0]).toMatchObject({
+      piiType: 'ACCOUNT_NUMBER',
+      exactQuote: '4821',
+      suggestedExemptionCode: 'b(4)'
+    });
+
+    const cardEndingIn = scan('Refund issued to card ending in 998877 automatically.');
+    expect(cardEndingIn).toHaveLength(1);
+    expect(cardEndingIn[0]).toMatchObject({
+      piiType: 'ACCOUNT_NUMBER',
+      exactQuote: '998877',
+      suggestedExemptionCode: 'b(4)'
+    });
+
+    // Years after non-ending labels must not false-positive.
+    expect(scan('Policy 2025 and Bank 2026 review memo.')).toEqual([]);
   });
 
   it('rejects SSNs with 000, 666 and 9xx area numbers', () => {
@@ -197,7 +245,8 @@ describe('linear-time scanning on adversarial input', () => {
   }
 
   it('matches exactly what the specified account pattern matches (3,000 seeded inputs)', () => {
-    const specified = /(?:Account|Acct|Routing|Policy|Card|Member|Bank)\s*(?:#|No\.?|Number)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{5,19})\b/gi;
+    const specified =
+      /(Account|Acct|Routing|Policy|Card|Member|Bank)\s*(?:#|No\.?|Number)?\s*[:#-]?\s*(?=[A-Z0-9-]{0,19}\d)([A-Z0-9][A-Z0-9-]{5,19})\b/gi;
     const atoms = ['Account', 'acct', 'Routing', 'Card', 'No', 'No.', 'Number', '#', ':', '-', ' ', '  ', '\t', '\n', '12', '3456', '7890', 'AB', 'x', '.'];
     let state = 99;
     const pick = (): string => {
@@ -207,13 +256,22 @@ describe('linear-time scanning on adversarial input', () => {
     let compared = 0;
     for (let i = 0; i < 3_000; i += 1) {
       const text = Array.from({ length: 1 + (i % 14) }, pick).join('');
-      const expected = [...text.matchAll(specified)]
-        .filter((m) => (m[1]!.match(/\d/g) ?? []).length >= 4)
-        .map((m) => `${m.index + m[0].length - m[1]!.length}-${m.index + m[0].length}`);
+      const expected: string[] = [];
+      specified.lastIndex = 0;
+      let sm = specified.exec(text);
+      while (sm !== null) {
+        const id = sm[2]!;
+        if ((id.match(/\d/g) ?? []).length < 4) {
+          specified.lastIndex = sm.index + sm[1]!.length;
+        } else {
+          expected.push(`${sm.index + sm[0].length - id.length}-${sm.index + sm[0].length}`);
+        }
+        sm = specified.exec(text);
+      }
       const actual = scan(text)
         .filter((f) => f.piiType === 'ACCOUNT_NUMBER')
         .map((f) => `${f.startOffset}-${f.endOffset}`);
-      // Card-shaped digit runs are also ACCOUNT_NUMBER; compare only when none are present.
+      // Card-shaped digit runs are PAYMENT_CARD; compare only when none are present.
       if (/(?:\d[ -]?){12,18}\d/.test(text)) continue;
       expect(actual, JSON.stringify(text)).toEqual(expected);
       compared += 1;

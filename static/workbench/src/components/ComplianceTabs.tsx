@@ -12,14 +12,16 @@ import {
 import { checkClientQuoteLeak, collectSensitiveQuotes } from '../utils/redactionProjection';
 import { PrrIcon } from './Icons';
 
-export type ComplianceTabId = 'vaughn' | 'clock' | 'gates';
+export type ComplianceTabId = 'vaughn' | 'conflicts' | 'clock' | 'gates';
 
 export interface ComplianceTabsProps {
   bundle: CaseBundleView;
+  userDisplayNames: Readonly<Record<string, string>>;
   readOnly: boolean;
   busy: boolean;
   hiddenOnNarrow: boolean;
   onJumpToParagraph: (recordId: string, paragraphId: string) => void;
+  onViewPrecedentCase?: (issueKey: string) => void;
   onPauseHold: (reason: string) => Promise<boolean>;
   onResumeHold: () => Promise<boolean>;
   onGrantExtension: (addedBusinessDays: number, statutoryBasis: string) => Promise<boolean>;
@@ -27,12 +29,22 @@ export interface ComplianceTabsProps {
   onSimulateGates: () => Promise<void>;
 }
 
+function formatOfficerName(
+  accountId: string | undefined,
+  userDisplayNames: Readonly<Record<string, string>>
+): string {
+  if (!accountId) return 'an officer';
+  return userDisplayNames[accountId] ?? 'an officer';
+}
+
 export function ComplianceTabs({
   bundle,
+  userDisplayNames,
   readOnly,
   busy,
   hiddenOnNarrow,
   onJumpToParagraph,
+  onViewPrecedentCase,
   onPauseHold,
   onResumeHold,
   onGrantExtension,
@@ -59,8 +71,13 @@ export function ComplianceTabs({
     [bundle.redactions, bundle.findings]
   );
 
+  const vaughnRedactions = useMemo(
+    () => bundle.redactions.filter((r) => r.humanDecision !== 'SUPERSEDED'),
+    [bundle.redactions]
+  );
+
   const filteredRedactions = useMemo(() => {
-    const list = bundle.redactions.filter(
+    const list = vaughnRedactions.filter(
       (r) =>
         (decisionFilter === 'ALL' || r.humanDecision === decisionFilter) &&
         (codeFilter === 'ALL' || r.exemptionCode === codeFilter)
@@ -71,9 +88,20 @@ export function ComplianceTabs({
       }
       return a.recordId.localeCompare(b.recordId) || a.paragraphId.localeCompare(b.paragraphId);
     });
-  }, [bundle.redactions, decisionFilter, codeFilter, sortBy]);
+  }, [vaughnRedactions, decisionFilter, codeFilter, sortBy]);
 
   const openHold = bundle.case.holds.find((h) => h.resumedOn === null) ?? null;
+  const sortedConflicts = useMemo(() => {
+    return [...bundle.conflicts].sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'ACTIVE' ? -1 : 1;
+      if (a.acknowledged !== b.acknowledged) return a.acknowledged ? 1 : -1;
+      return a.recordId.localeCompare(b.recordId) || a.paragraphId.localeCompare(b.paragraphId);
+    });
+  }, [bundle.conflicts]);
+  const activeConflictsCount = bundle.conflicts.filter((c) => c.status === 'ACTIVE').length;
+  const unacknowledgedConflictsCount = bundle.conflicts.filter(
+    (c) => c.status === 'ACTIVE' && !c.acknowledged
+  ).length;
   const holdLeak = checkClientQuoteLeak(holdReason, sensitiveQuotes);
   const extLeak = checkClientQuoteLeak(extBasis, sensitiveQuotes);
   const noRecLeak = checkClientQuoteLeak(noRecRationale, sensitiveQuotes);
@@ -114,7 +142,19 @@ export function ComplianceTabs({
           onClick={() => setActiveTab('vaughn')}
         >
           <PrrIcon name="list-checklist" label="" />
-          Vaughn Exemption Log ({bundle.redactions.length})
+          Vaughn Exemption Log ({vaughnRedactions.length})
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'conflicts'}
+          className="prr-tab-btn"
+          data-testid="tab-precedent-conflicts"
+          onClick={() => setActiveTab('conflicts')}
+        >
+          <PrrIcon name="warning" label="" />
+          Precedent Conflicts ({activeConflictsCount})
         </button>
 
         <button
@@ -153,15 +193,15 @@ export function ComplianceTabs({
                   value={decisionFilter}
                   onChange={(e) => setDecisionFilter(e.target.value as 'ALL' | HumanDecision)}
                 >
-                  <option value="ALL">All ({bundle.redactions.length})</option>
+                  <option value="ALL">All ({vaughnRedactions.length})</option>
                   <option value="UPHELD">
-                    Upheld ({bundle.redactions.filter((r) => r.humanDecision === 'UPHELD').length})
+                    Upheld ({vaughnRedactions.filter((r) => r.humanDecision === 'UPHELD').length})
                   </option>
                   <option value="PENDING">
-                    Pending ({bundle.redactions.filter((r) => r.humanDecision === 'PENDING').length})
+                    Pending ({vaughnRedactions.filter((r) => r.humanDecision === 'PENDING').length})
                   </option>
                   <option value="REJECTED">
-                    Rejected ({bundle.redactions.filter((r) => r.humanDecision === 'REJECTED').length})
+                    Rejected ({vaughnRedactions.filter((r) => r.humanDecision === 'REJECTED').length})
                   </option>
                 </select>
               </label>
@@ -271,7 +311,144 @@ export function ComplianceTabs({
         </div>
       ) : null}
 
-      {/* Tab 2: Statutory Clock & Holds */}
+      {/* Tab 2: Cross-Case Precedent Conflicts */}
+      {activeTab === 'conflicts' ? (
+        <div
+          className="prr-tab-panel"
+          role="tabpanel"
+          data-testid="precedent-conflicts-panel"
+          aria-label="Precedent Conflicts"
+        >
+          <div className="prr-header-row">
+            <div>
+              <strong>
+                Cross-Case Precedent Conflicts ({activeConflictsCount} active,{' '}
+                {unacknowledgedConflictsCount} awaiting acknowledgment)
+              </strong>
+              <div className="prr-case-subtitle">
+                Every active Public-Domain Waiver or Exemption Consistency warning across all
+                records in this case must be resolved or acknowledged by an officer before release.
+              </div>
+            </div>
+          </div>
+
+          {sortedConflicts.length === 0 ? (
+            <p className="prr-case-subtitle">
+              No cross-case precedent conflicts detected across the records in this case.
+            </p>
+          ) : (
+            <div className="prr-table-wrap">
+              <table className="prr-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>Record &amp; Paragraph</th>
+                    <th>Prior Precedent</th>
+                    <th>Status</th>
+                    <th>Officer Acknowledgment</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedConflicts.map((conflict) => {
+                    const isWaiver = conflict.type === 'WAIVER_WARNING';
+                    return (
+                      <tr key={conflict.id}>
+                        <td>
+                          <span
+                            className={`prr-lozenge ${
+                              isWaiver ? 'prr-lozenge-danger' : 'prr-lozenge-warning'
+                            }`}
+                          >
+                            <PrrIcon
+                              name={isWaiver ? 'error' : 'warning'}
+                              label={isWaiver ? 'Waiver warning' : 'Precedent warning'}
+                            />
+                            {isWaiver
+                              ? 'Public-Domain Waiver Warning'
+                              : 'Exemption Consistency Conflict'}
+                          </span>
+                        </td>
+                        <td>
+                          <div>{recordTitleMap.get(conflict.recordId) ?? conflict.recordId}</div>
+                          <button
+                            type="button"
+                            className="prr-paragraph-anchor"
+                            onClick={() =>
+                              onJumpToParagraph(conflict.recordId, conflict.paragraphId)
+                            }
+                          >
+                            Jump to {conflict.paragraphId}
+                          </button>
+                        </td>
+                        <td>
+                          {onViewPrecedentCase ? (
+                            <button
+                              type="button"
+                              className="prr-btn prr-btn-sm prr-btn-subtle"
+                              onClick={() => onViewPrecedentCase(conflict.precedentCaseKey)}
+                            >
+                              <span className="prr-mono">{conflict.precedentCaseKey}</span>
+                            </button>
+                          ) : (
+                            <span className="prr-mono">{conflict.precedentCaseKey}</span>
+                          )}
+                          {conflict.precedentExemptionCode ? (
+                            <div className="prr-case-subtitle">
+                              Prior exemption:{' '}
+                              <span className="prr-mono">{conflict.precedentExemptionCode}</span>
+                            </div>
+                          ) : (
+                            <div className="prr-case-subtitle">Previously released unredacted</div>
+                          )}
+                        </td>
+                        <td>
+                          <span
+                            className={`prr-lozenge ${
+                              conflict.status === 'ACTIVE'
+                                ? conflict.acknowledged
+                                  ? 'prr-lozenge-info'
+                                  : 'prr-lozenge-danger'
+                                : 'prr-lozenge-success'
+                            }`}
+                          >
+                            {conflict.status}
+                          </span>
+                        </td>
+                        <td>
+                          {conflict.acknowledged ? (
+                            <div>
+                              <span className="prr-lozenge prr-lozenge-success">Acknowledged</span>
+                              <div className="prr-case-subtitle">
+                                Acknowledged by{' '}
+                                {formatOfficerName(conflict.acknowledgedBy, userDisplayNames)}
+                                {conflict.acknowledgmentNote ? `: ${conflict.acknowledgmentNote}` : ''}
+                              </div>
+                            </div>
+                          ) : conflict.status === 'ACTIVE' ? (
+                            <button
+                              type="button"
+                              className="prr-btn prr-btn-sm"
+                              onClick={() =>
+                                onJumpToParagraph(conflict.recordId, conflict.paragraphId)
+                              }
+                            >
+                              Review in {conflict.paragraphId}
+                            </button>
+                          ) : (
+                            <span className="prr-case-subtitle">Resolved via redaction alignment</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Tab 3: Statutory Clock & Holds */}
       {activeTab === 'clock' ? (
         <div className="prr-tab-panel" role="tabpanel" aria-label="Statutory Clock and Holds">
           <div className="prr-kpi-grid">
@@ -298,7 +475,8 @@ export function ComplianceTabs({
               <span className="prr-kpi-label">Effective Due Date</span>
               <span className="prr-kpi-value prr-mono">{bundle.clock.effectiveDueDate}</span>
               <span className="prr-case-subtitle">
-                Remaining: {bundle.clock.remainingBusinessDays} business days
+                Remaining: {bundle.clock.remainingBusinessDays}{' '}
+                {Math.abs(bundle.clock.remainingBusinessDays) === 1 ? 'business day' : 'business days'}
               </span>
             </div>
           </div>
@@ -454,8 +632,11 @@ export function ComplianceTabs({
                 <ul className="prr-issue-gate-list">
                   {bundle.case.extensions.map((ext) => (
                     <li key={ext.id}>
-                      <strong>+{ext.addedBusinessDays} business days</strong> on{' '}
-                      <span className="prr-mono">{ext.grantedOn}</span>: {ext.statutoryBasis}
+                      <strong>
+                        +{ext.addedBusinessDays}{' '}
+                        {ext.addedBusinessDays === 1 ? 'business day' : 'business days'}
+                      </strong>{' '}
+                      on <span className="prr-mono">{ext.grantedOn}</span>: {ext.statutoryBasis}
                     </li>
                   ))}
                 </ul>
@@ -522,8 +703,13 @@ export function ComplianceTabs({
                 <div className="prr-banner prr-banner-success">
                   <span>
                     Signed by{' '}
-                    <strong>{bundle.case.noResponsiveRecordsDetermination.officerAccountId}</strong>:{' '}
-                    {bundle.case.noResponsiveRecordsDetermination.rationale}
+                    <strong>
+                      {formatOfficerName(
+                        bundle.case.noResponsiveRecordsDetermination.officerAccountId,
+                        userDisplayNames
+                      )}
+                    </strong>
+                    : {bundle.case.noResponsiveRecordsDetermination.rationale}
                   </span>
                 </div>
               ) : (

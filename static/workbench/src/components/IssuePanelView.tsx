@@ -6,7 +6,9 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  isRovoEnabled,
   navigateToWorkbench,
+  openRovoOfficer,
   prrApi,
   type HostContext
 } from '../api/bridgeClient';
@@ -28,7 +30,9 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
   const [summary, setSummary] = useState<CaseSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [rovoAvailable, setRovoAvailable] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [trackTitle, setTrackTitle] = useState('');
   const [showTrackForm, setShowTrackForm] = useState(false);
 
@@ -53,6 +57,29 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
   useEffect(() => {
     void loadSummary();
   }, [loadSummary]);
+
+  useEffect(() => {
+    let active = true;
+    void isRovoEnabled().then((enabled) => {
+      if (active) setRovoAvailable(enabled);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleOpenRovo = async (): Promise<void> => {
+    if (!summary || !summary.tracked) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    const prompt = `Review Public Records Request ${summary.issueKey} for statutory FOIA exemptions, cross-case precedent conflicts, and verbatim PENDING redaction proposals.`;
+    const res = await openRovoOfficer(prompt);
+    if (!res.opened) {
+      setErrorMessage(res.message ?? 'Rovo is not enabled on this Jira site.');
+    } else if (res.message) {
+      setStatusMessage(res.message);
+    }
+  };
 
   const handleTrackIssue = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
@@ -105,6 +132,15 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
           <div className="prr-banner-content">
             <PrrIcon name="error" label="" />
             <span>{errorMessage}</span>
+          </div>
+        </div>
+      ) : null}
+
+      {statusMessage ? (
+        <div className="prr-banner prr-banner-info" role="status" style={{ marginBottom: 12 }}>
+          <div className="prr-banner-content">
+            <PrrIcon name="information" label="" />
+            <span>{statusMessage}</span>
           </div>
         </div>
       ) : null}
@@ -234,18 +270,32 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
 
           {/* Row 3: 6-Gate Closure Summary */}
           <div
-            className={`prr-banner ${summary.gates.passed ? 'prr-banner-success' : 'prr-banner-danger'}`}
+            className={`prr-banner ${
+              summary.gates.passed
+                ? 'prr-banner-success'
+                : summary.gates.preReleasePassed
+                  ? 'prr-banner-info'
+                  : 'prr-banner-danger'
+            }`}
             style={{ flexDirection: 'column', alignItems: 'stretch' }}
           >
             <div className="prr-header-row">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
                 <PrrIcon
                   name={summary.gates.passed ? 'lock-unlocked' : 'lock-locked'}
-                  label={summary.gates.passed ? 'Closure gate passed' : 'Closure gate locked'}
+                  label={
+                    summary.gates.passed
+                      ? 'Closure gate passed'
+                      : summary.gates.preReleasePassed
+                        ? 'Awaiting final seal'
+                        : 'Closure gate locked'
+                  }
                 />
                 {summary.gates.passed
                   ? 'Closure Gate: PASS (6/6)'
-                  : `Closure Gate: BLOCKED (${summary.gates.gates.filter((g) => g.passed).length}/6 passed)`}
+                  : summary.gates.preReleasePassed
+                    ? 'Closure Gate: Pre-Release Passed (5/6) · Awaiting final seal'
+                    : `Closure Gate: BLOCKED (${summary.gates.gates.filter((g) => g.passed).length}/6 passed)`}
               </span>
               <button
                 type="button"
@@ -281,6 +331,19 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
               <PrrIcon name="link-external" label="" />
               Open Full Redaction Workbench
             </button>
+
+            {rovoAvailable ? (
+              <button
+                type="button"
+                className="prr-btn"
+                data-testid="issue-panel-rovo-btn"
+                disabled={busy}
+                onClick={() => void handleOpenRovo()}
+              >
+                <PrrIcon name="ai-agent" label="Public Records Officer" />
+                Review with Public Records Officer
+              </button>
+            ) : null}
           </div>
         </section>
       )}

@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   consumePreferredIssueKey,
+  isRovoEnabled,
+  openRovoOfficer,
   prrApi,
   type HostContext
 } from '../api/bridgeClient';
 import type {
   CaseBundleView,
   CaseStatus,
+  CaseSummaryView,
   CreateCasePayload,
   ExemptionCode,
   IngestSourcePayload,
@@ -21,7 +24,13 @@ import { ComplianceTabs } from './ComplianceTabs';
 import { CreateCaseModal } from './CreateCaseModal';
 import { PrrIcon } from './Icons';
 import { IngestRecordModal } from './IngestRecordModal';
-import { LedgerHeader } from './LedgerHeader';
+import {
+  LedgerHeader,
+  clockPillClass,
+  formatClockPillText,
+  formatStatusLabel,
+  statusLozengeClass
+} from './LedgerHeader';
 import {
   OriginalSourcePane,
   type NonVerbatimFeedback
@@ -31,12 +40,23 @@ import {
   RedactedPreviewPane,
   type SafeRedactionProvenance
 } from './RedactedPreviewPane';
+import { ResetDemoModal, type ResetDemoEntryItem } from './ResetDemoModal';
 
 type NarrowTab = 'original' | 'redacted' | 'compliance';
 
 interface FeedbackBanner {
   tone: 'info' | 'success' | 'warning' | 'danger';
   text: string;
+}
+
+interface PendingJump {
+  recordId: string;
+  paragraphId: string;
+  nonce: number;
+}
+
+function pluralize(count: number, singular: string, plural?: string): string {
+  return `${count} ${count === 1 ? singular : (plural ?? `${singular}s`)}`;
 }
 
 export interface WorkbenchPageProps {
@@ -47,13 +67,17 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const [bootstrap, setBootstrap] = useState<WorkspaceBootstrap | null>(null);
   const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null);
   const [bundle, setBundle] = useState<CaseBundleView | null>(null);
+  const [readOnlySummary, setReadOnlySummary] = useState<CaseSummaryView | null>(null);
+  const [userDisplayNames, setUserDisplayNames] = useState<Record<string, string>>({});
   const [activeRecordId, setActiveRecordId] = useState<string | null>(null);
   const [focusedParagraphId, setFocusedParagraphId] = useState<string | null>(null);
+  const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [triageFilter, setTriageFilter] = useState<TriageFilter>('ALL');
   const [narrowTab, setNarrowTab] = useState<NarrowTab>('original');
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [rovoAvailable, setRovoAvailable] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
   const [nonVerbatimFeedback, setNonVerbatimFeedback] = useState<NonVerbatimFeedback | null>(null);
 
@@ -61,50 +85,111 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const [ingestError, setIngestError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [resetDemoOpen, setResetDemoOpen] = useState(false);
 
   const originalScrollRef = useRef<HTMLDivElement>(null);
   const redactedScrollRef = useRef<HTMLDivElement>(null);
   const isSyncingScrollRef = useRef(false);
+  const requestedUserIdsRef = useRef<Set<string>>(new Set());
 
-  const loadBundle = useCallback(async (issueKey: string): Promise<CaseBundleView | null> => {
-    const res = await prrApi.getCaseBundle(issueKey);
-    if (!res.ok) {
-      setBundle(null);
-      setFeedback({ tone: 'danger', text: res.message });
-      return null;
-    }
-    setBundle(res.data);
-    setSelectedIssueKey(res.data.case.issueKey);
-    setActiveRecordId((prev) =>
-      prev && res.data.records.some((r) => r.recordId === prev)
-        ? prev
-        : res.data.records[0]?.recordId ?? null
-    );
-    setFocusedParagraphId((prev) => {
-      const targetRec =
-        res.data.records.find((r) => r.recordId === activeRecordId) ?? res.data.records[0];
-      if (prev && targetRec?.paragraphs.some((p) => p.id === prev)) {
-        return prev;
-      }
-      return targetRec?.paragraphs[0]?.id ?? null;
+  const showFeedback = useCallback((next: FeedbackBanner | null): void => {
+    setFeedback((prev) => {
+      if (next === null) return null;
+      if (prev && prev.tone === next.tone && prev.text === next.text) return prev;
+      return next;
     });
-    return res.data;
-  }, [activeRecordId]);
+  }, []);
+
+  const canEdit = bootstrap?.permissions.canEdit ?? false;
+  const canCreate = bootstrap?.permissions.canCreate ?? false;
+
+  const loadReadOnlySummary = useCallback(
+    async (issueKey: string, fallbackList?: readonly CaseSummaryView[]): Promise<CaseSummaryView | null> => {
+      const res = await prrApi.getCaseSummary(issueKey);
+      if (res.ok && res.data.tracked) {
+        setBundle(null);
+        setReadOnlySummary(res.data);
+        setSelectedIssueKey(res.data.issueKey);
+        return res.data;
+      }
+      const fallback = fallbackList?.find((c) => c.issueKey === issueKey) ?? null;
+      if (fallback) {
+        setBundle(null);
+        setReadOnlySummary(fallback);
+        setSelectedIssueKey(fallback.issueKey);
+        return fallback;
+      }
+      setBundle(null);
+      setReadOnlySummary(null);
+      if (!res.ok) {
+        showFeedback({ tone: 'danger', text: res.message });
+      }
+      return null;
+    },
+    [showFeedback]
+  );
+
+  const loadBundle = useCallback(
+    async (
+      issueKey: string,
+      opts?: { allowEdit?: boolean; summaryFallback?: readonly CaseSummaryView[] }
+    ): Promise<CaseBundleView | null> => {
+      const mayEdit = opts?.allowEdit ?? canEdit;
+      if (!mayEdit) {
+        await loadReadOnlySummary(issueKey, opts?.summaryFallback ?? bootstrap?.cases);
+        return null;
+      }
+      const res = await prrApi.getCaseBundle(issueKey);
+      if (!res.ok) {
+        if (res.errorCode === 'INSUFFICIENT_PERMISSION') {
+          await loadReadOnlySummary(issueKey, opts?.summaryFallback ?? bootstrap?.cases);
+          return null;
+        }
+        setBundle(null);
+        setReadOnlySummary(null);
+        showFeedback({ tone: 'danger', text: res.message });
+        return null;
+      }
+      setReadOnlySummary(null);
+      setBundle(res.data);
+      setSelectedIssueKey(res.data.case.issueKey);
+      setActiveRecordId((prev) =>
+        prev && res.data.records.some((r) => r.recordId === prev)
+          ? prev
+          : res.data.records[0]?.recordId ?? null
+      );
+      setFocusedParagraphId((prev) => {
+        const targetRec =
+          res.data.records.find((r) => r.recordId === activeRecordId) ?? res.data.records[0];
+        if (prev && targetRec?.paragraphs.some((p) => p.id === prev)) {
+          return prev;
+        }
+        return targetRec?.paragraphs[0]?.id ?? null;
+      });
+      return res.data;
+    },
+    [activeRecordId, bootstrap?.cases, canEdit, loadReadOnlySummary, showFeedback]
+  );
 
   const loadWorkspace = useCallback(
     async (preferredKey?: string | null): Promise<void> => {
       const bootRes = await prrApi.getWorkspaceBootstrap();
       if (!bootRes.ok) {
-        setFeedback({ tone: 'danger', text: bootRes.message });
+        showFeedback({ tone: 'danger', text: bootRes.message });
         setLoading(false);
         return;
       }
       setBootstrap(bootRes.data);
+      if (bootRes.data.currentUser.displayName) {
+        const { accountId, displayName } = bootRes.data.currentUser;
+        setUserDisplayNames((prev) => (prev[accountId] === displayName ? prev : { ...prev, [accountId]: displayName }));
+      }
 
       const cases = bootRes.data.cases;
       if (cases.length === 0) {
         setSelectedIssueKey(null);
         setBundle(null);
+        setReadOnlySummary(null);
         setActiveRecordId(null);
         setLoading(false);
         return;
@@ -115,16 +200,60 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
           ? preferredKey
           : cases.find((c) => c.status === 'REVIEWING')?.issueKey ?? cases[0]!.issueKey;
 
-      await loadBundle(candidate);
+      await loadBundle(candidate, {
+        allowEdit: bootRes.data.permissions.canEdit,
+        summaryFallback: cases
+      });
       setLoading(false);
     },
-    [loadBundle]
+    [loadBundle, showFeedback]
   );
+
+  // Resolve Jira display names for officer account IDs referenced in the active bundle.
+  useEffect(() => {
+    if (!bundle) return;
+    const ids = new Set<string>();
+    for (const c of bundle.conflicts) {
+      if (c.acknowledgedBy) ids.add(c.acknowledgedBy);
+    }
+    if (bundle.case.noResponsiveRecordsDetermination?.officerAccountId) {
+      ids.add(bundle.case.noResponsiveRecordsDetermination.officerAccountId);
+    }
+    for (const r of bundle.redactions) {
+      if (r.decidedBy) ids.add(r.decidedBy);
+    }
+    const toFetch = [...ids].filter(
+      (id) => !userDisplayNames[id] && !requestedUserIdsRef.current.has(id)
+    );
+    if (toFetch.length === 0) return;
+    for (const id of toFetch) requestedUserIdsRef.current.add(id);
+
+    let active = true;
+    void prrApi.resolveUserDisplayNames(toFetch.slice(0, 25)).then((res) => {
+      if (!active || !res.ok) return;
+      if (Object.keys(res.data.users).length > 0) {
+        setUserDisplayNames((prev) => ({ ...prev, ...res.data.users }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [bundle, userDisplayNames]);
 
   useEffect(() => {
     const preferred = consumePreferredIssueKey() ?? hostContext.issueKey;
     void loadWorkspace(preferred);
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void isRovoEnabled().then((enabled) => {
+      if (active) setRovoAvailable(enabled);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const refreshBootstrapSilent = useCallback(async (): Promise<void> => {
@@ -298,9 +427,21 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     if (!container) return;
     const el = container.querySelector(`[data-paragraph-id="${paragraphId}"]`);
     if (el instanceof HTMLElement) {
-      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const targetTop = container.scrollTop + (elRect.top - containerRect.top) - 8;
+      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'auto' });
     }
   };
+
+  const scrollBothPanesToParagraph = useCallback((paragraphId: string): void => {
+    isSyncingScrollRef.current = true;
+    scrollPaneToParagraph(originalScrollRef.current, paragraphId);
+    scrollPaneToParagraph(redactedScrollRef.current, paragraphId);
+    requestAnimationFrame(() => {
+      isSyncingScrollRef.current = false;
+    });
+  }, []);
 
   const handleFocusParagraph = useCallback(
     (paragraphId: string, jumpToOriginal = false): void => {
@@ -309,12 +450,22 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         setNarrowTab('original');
       }
       requestAnimationFrame(() => {
-        scrollPaneToParagraph(originalScrollRef.current, paragraphId);
-        scrollPaneToParagraph(redactedScrollRef.current, paragraphId);
+        scrollBothPanesToParagraph(paragraphId);
       });
     },
-    []
+    [scrollBothPanesToParagraph]
   );
+
+  useEffect(() => {
+    if (!pendingJump) return;
+    if (activeRecord?.recordId !== pendingJump.recordId) return;
+    const { paragraphId, nonce } = pendingJump;
+    const rafId = requestAnimationFrame(() => {
+      scrollBothPanesToParagraph(paragraphId);
+      setPendingJump((current) => (current && current.nonce === nonce ? null : current));
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [activeRecord?.recordId, pendingJump, scrollBothPanesToParagraph]);
 
   const handleSelectNarrowTab = (next: NarrowTab): void => {
     setNarrowTab(next);
@@ -371,6 +522,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const handleSelectCase = async (issueKey: string): Promise<void> => {
     if (!issueKey) return;
     setBusy(true);
+    setPendingJump(null);
     setTriageFilter('ALL');
     setNonVerbatimFeedback(null);
     await loadBundle(issueKey);
@@ -423,7 +575,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     setTriageFilter('ALL');
     setFeedback({
       tone: 'success',
-      text: `Ingested record (${res.data.paragraphCount} paragraphs, ${res.data.findingsCount} PII hits detected, ${res.data.activeConflicts} active conflicts).`
+      text: `Ingested record (${pluralize(res.data.paragraphCount, 'paragraph')}, ${pluralize(res.data.findingsCount, 'PII hit')} detected, ${pluralize(res.data.activeConflicts, 'active conflict')}).`
     });
     await refreshBootstrapSilent();
     return true;
@@ -519,6 +671,16 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     decisionNote?: string;
   }): Promise<boolean> => {
     if (!bundle || !activeRecord) return false;
+    const priorItem = bundle.redactions.find(
+      (r) => r.recordId === activeRecord.recordId && r.id === input.redactionId
+    );
+    const wasPending = priorItem?.humanDecision === 'PENDING';
+    const priorDetectedCount = bundle.findings.filter(
+      (f) => f.recordId === activeRecord.recordId && f.status === 'DETECTED'
+    ).length;
+    const priorPendingCount = bundle.redactions.filter(
+      (r) => r.recordId === activeRecord.recordId && r.humanDecision === 'PENDING'
+    ).length;
     setBusy(true);
     const res = await prrApi.decideRedaction({
       issueKey: bundle.case.issueKey,
@@ -530,12 +692,31 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
       ...(input.rationale !== undefined ? { rationale: input.rationale } : {}),
       ...(input.decisionNote !== undefined ? { decisionNote: input.decisionNote } : {})
     });
-    const ok = await handleMutationResult(
-      res,
-      input.decision === 'UPHELD'
-        ? 'Redaction upheld and projected into live redacted preview.'
-        : 'Redaction rejected and removed from redacted preview.'
-    );
+    let successMessage = 'Redaction upheld and projected into live redacted preview.';
+    if (input.decision === 'REJECTED') {
+      if (wasPending) {
+        successMessage = 'Proposal rejected.';
+      } else if (res.ok) {
+        const nextDetectedCount = res.data.findings.filter(
+          (f) => f.recordId === activeRecord.recordId && f.status === 'DETECTED'
+        ).length;
+        const nextPendingCount = res.data.redactions.filter(
+          (r) => r.recordId === activeRecord.recordId && r.humanDecision === 'PENDING'
+        ).length;
+        const reopenedPii = Math.max(0, nextDetectedCount - priorDetectedCount);
+        const reopenedProposals = Math.max(0, nextPendingCount - priorPendingCount);
+        const parts: string[] = [];
+        if (reopenedPii > 0) parts.push(pluralize(reopenedPii, 'PII hit'));
+        if (reopenedProposals > 0) parts.push(pluralize(reopenedProposals, 'proposal'));
+        successMessage =
+          parts.length > 0
+            ? `Redaction rejected; ${parts.join(' and ')} reopened.`
+            : 'Redaction rejected and removed from redacted preview.';
+      } else {
+        successMessage = 'Redaction rejected and removed from redacted preview.';
+      }
+    }
+    const ok = await handleMutationResult(res, successMessage);
     setBusy(false);
     return ok;
   };
@@ -628,16 +809,18 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   };
 
   const handleSimulateGates = async (): Promise<void> => {
-    if (!bundle) return;
+    const targetIssueKey = bundle?.case.issueKey ?? readOnlySummary?.issueKey;
+    if (!targetIssueKey) return;
     setBusy(true);
-    const res = await prrApi.simulateClosureGate(bundle.case.issueKey);
+    const res = await prrApi.simulateClosureGate(targetIssueKey);
     setBusy(false);
     if (!res.ok) {
-      setFeedback({ tone: 'danger', text: res.message });
+      showFeedback({ tone: 'danger', text: res.message });
       return;
     }
     setBundle((prev) => (prev ? { ...prev, gates: res.data } : prev));
-    setFeedback({
+    setReadOnlySummary((prev) => (prev ? { ...prev, gates: res.data } : prev));
+    showFeedback({
       tone: res.data.passed ? 'success' : 'info',
       text: res.data.passed
         ? 'Live closure gate evaluation passed all 6 compliance checks.'
@@ -665,26 +848,67 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     setBusy(false);
   };
 
-  const handleResetDemo = async (): Promise<void> => {
+  const handleConfirmResetDemo = async (): Promise<void> => {
     setBusy(true);
     const res = await prrApi.resetDemo();
     if (!res.ok) {
-      setFeedback({ tone: 'danger', text: res.message });
+      setResetDemoOpen(false);
+      showFeedback({ tone: 'danger', text: res.message });
       setBusy(false);
       return;
     }
+    setResetDemoOpen(false);
     await loadWorkspace(null);
-    setFeedback({
+    showFeedback({
       tone: 'info',
       text: `Demo reset complete — Removed cases: ${res.data.removedCases}, Deleted issues: ${res.data.deletedIssues}, Archived issues: ${res.data.archivedIssues}.`
     });
     setBusy(false);
   };
 
+  const resetDemoEntries = useMemo<ResetDemoEntryItem[]>(() => {
+    const entries = bootstrap?.demo.entries ?? [];
+    const titleByKey = new Map((bootstrap?.cases ?? []).map((c) => [c.issueKey, c.requestTitle] as const));
+    return entries.map((e) => {
+      const title = titleByKey.get(e.issueKey);
+      return title ? { issueKey: e.issueKey, requestTitle: title } : { issueKey: e.issueKey };
+    });
+  }, [bootstrap]);
+
   const handleJumpToParagraph = (recordId: string, paragraphId: string): void => {
     setActiveRecordId(recordId);
     setTriageFilter('ALL');
-    handleFocusParagraph(paragraphId, true);
+    setFocusedParagraphId(paragraphId);
+    setNarrowTab('original');
+    setPendingJump((prev) => ({ recordId, paragraphId, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
+
+  const handleOpenRovo = async (): Promise<void> => {
+    if (!bundle) return;
+    const recordHint = activeRecord ? ` starting with record ${activeRecord.recordId}` : '';
+    const prompt = `Review Public Records Request ${bundle.case.issueKey}${recordHint} for statutory FOIA exemptions, cross-case precedent conflicts, and verbatim PENDING redaction proposals.`;
+    const res = await openRovoOfficer(prompt);
+    if (!res.opened) {
+      showFeedback({ tone: 'warning', text: res.message ?? 'Rovo is not enabled on this Jira site.' });
+    } else if (res.message) {
+      showFeedback({ tone: 'info', text: res.message });
+    }
+  };
+
+  const handleRefreshCase = async (): Promise<void> => {
+    if (!bundle) return;
+    setBusy(true);
+    const reloaded = await loadBundle(bundle.case.issueKey);
+    await refreshBootstrapSilent();
+    if (reloaded) {
+      const pendingCount = reloaded.redactions.filter((r) => r.humanDecision === 'PENDING').length;
+      const activeConflictCount = reloaded.conflicts.filter((c) => c.status === 'ACTIVE').length;
+      showFeedback({
+        tone: 'info',
+        text: `Reloaded ${reloaded.case.issueKey} (${pluralize(pendingCount, 'pending proposal')}, ${pluralize(activeConflictCount, 'active conflict')}).`
+      });
+    }
+    setBusy(false);
   };
 
   return (
@@ -696,14 +920,23 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         bundle={bundle}
         busy={busy}
         demoSeeded={bootstrap?.demo.seeded ?? false}
-        onSelectCase={(key) => void handleSelectCase(key)}
+        rovoAvailable={rovoAvailable}
+        canEdit={canEdit}
+        canCreate={canCreate}
+        onSelectCase={(key) => {
+          showFeedback(null);
+          void handleSelectCase(key);
+        }}
         onOpenCreateCase={() => {
+          showFeedback(null);
           setCreateError(null);
           setCreateOpen(true);
         }}
         onTransitionStatus={(to) => void handleTransitionStatus(to)}
         onSeedDemo={() => void handleSeedDemo()}
-        onResetDemo={() => void handleResetDemo()}
+        onResetDemo={() => setResetDemoOpen(true)}
+        onOpenRovo={() => void handleOpenRovo()}
+        onRefreshCase={() => void handleRefreshCase()}
       />
 
       {/* Live Feedback & Status Announcements */}
@@ -761,28 +994,148 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
               deterministic PII pre-screening, live tactile black-bar redaction previews,
               cross-case precedent conflict warnings, and statutory clock tracking.
             </p>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+            {canCreate ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+                <button
+                  type="button"
+                  className="prr-btn prr-btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleSeedDemo()}
+                >
+                  <PrrIcon name="refresh" label="" />
+                  Seed Realistic Demo (3 Scenarios)
+                </button>
+                <button
+                  type="button"
+                  className="prr-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    showFeedback(null);
+                    setCreateError(null);
+                    setCreateOpen(true);
+                  }}
+                >
+                  <PrrIcon name="add" label="" />
+                  Create New PRR Case
+                </button>
+              </div>
+            ) : (
+              <div className="prr-banner prr-banner-info" role="status">
+                <div className="prr-banner-content">
+                  <PrrIcon name="information" label="" />
+                  <span>
+                    No public records cases are tracked in this project yet. Ask an editor for
+                    access to create or review cases.
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+        </main>
+      ) : !bundle && readOnlySummary ? (
+        <main className="prr-main">
+          <section
+            className="prr-issue-card"
+            data-testid="readonly-case-summary"
+            aria-label="Read-Only Case Summary"
+          >
+            <div className="prr-banner prr-banner-info" role="status">
+              <div className="prr-banner-content">
+                <PrrIcon name="information" label="" />
+                <span>
+                  You can view this case&apos;s status. Ask an editor for redaction access.
+                </span>
+              </div>
+            </div>
+
+            <div className="prr-header-row">
+              <div className="prr-case-title-row">
+                <span className="prr-lozenge prr-lozenge-neutral prr-mono">
+                  {readOnlySummary.issueKey}
+                </span>
+                <h1 className="prr-case-title">{readOnlySummary.requestTitle}</h1>
+                <span className={statusLozengeClass(readOnlySummary.status)}>
+                  {formatStatusLabel(readOnlySummary.status)}
+                </span>
+                {readOnlySummary.isDemo ? (
+                  <span className="prr-lozenge prr-lozenge-info">Demo</span>
+                ) : null}
+                {readOnlySummary.sealed ? (
+                  <span className="prr-lozenge prr-lozenge-success">
+                    <PrrIcon name="status-verified" label="Receipt verified" />
+                    Sealed Receipt
+                  </span>
+                ) : null}
+              </div>
+
+              <span className={clockPillClass(readOnlySummary.clock)}>
+                <PrrIcon name="clock" label="Statutory clock" />
+                {formatClockPillText(readOnlySummary.clock)}
+              </span>
+            </div>
+
+            <div className="prr-case-subtitle">
+              Received <span className="prr-mono">{readOnlySummary.clock.receivedOn}</span> ·{' '}
+              {pluralize(readOnlySummary.counts.records, 'responsive record')} ingested
+            </div>
+
+            <div className="prr-kpi-grid" role="group" aria-label="Case readiness summary">
+              <div className="prr-kpi-card">
+                <span className="prr-kpi-label">Responsive Records</span>
+                <span className="prr-kpi-value">{readOnlySummary.counts.records}</span>
+              </div>
+              <div className="prr-kpi-card">
+                <span className="prr-kpi-label">PII Unresolved</span>
+                <span className="prr-kpi-value">{readOnlySummary.counts.piiUnresolved}</span>
+              </div>
+              <div className="prr-kpi-card">
+                <span className="prr-kpi-label">Pending Proposals</span>
+                <span className="prr-kpi-value">{readOnlySummary.counts.pendingProposals}</span>
+              </div>
+              <div className="prr-kpi-card">
+                <span className="prr-kpi-label">Active Conflicts</span>
+                <span className="prr-kpi-value">{readOnlySummary.counts.activeConflicts}</span>
+              </div>
+            </div>
+
+            <div className="prr-header-row">
+              <strong>
+                {readOnlySummary.gates.passed
+                  ? 'All 6 Statutory Closure Gates Passed'
+                  : readOnlySummary.gates.preReleasePassed
+                    ? 'Pre-Release Gates (1–5) Passed · Awaiting Final Seal'
+                    : `Closure Gate Summary (${readOnlySummary.gates.gates.filter((g) => g.passed).length}/6 passed)`}
+              </strong>
               <button
                 type="button"
-                className="prr-btn prr-btn-primary"
+                className="prr-btn prr-btn-sm"
                 disabled={busy}
-                onClick={() => void handleSeedDemo()}
+                onClick={() => void handleSimulateGates()}
               >
                 <PrrIcon name="refresh" label="" />
-                Seed Realistic Demo (3 Scenarios)
+                Re-check Closure Gates
               </button>
-              <button
-                type="button"
-                className="prr-btn"
-                disabled={busy}
-                onClick={() => {
-                  setCreateError(null);
-                  setCreateOpen(true);
-                }}
-              >
-                <PrrIcon name="add" label="" />
-                Create New PRR Case
-              </button>
+            </div>
+
+            <div className="prr-gate-list">
+              {readOnlySummary.gates.gates.map((gate, idx) => (
+                <div
+                  key={gate.id}
+                  className="prr-gate-card"
+                  data-passed={gate.passed ? 'true' : 'false'}
+                >
+                  <PrrIcon
+                    name={gate.passed ? 'success' : 'error'}
+                    label={gate.passed ? 'Compliance check passed' : 'Gate blocked'}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <strong className="prr-mono" style={{ fontSize: 12 }}>
+                      Gate {idx + 1}: {gate.id}
+                    </strong>
+                    <span style={{ fontSize: 12 }}>{gate.reason}</span>
+                  </div>
+                </div>
+              ))}
             </div>
           </section>
         </main>
@@ -857,6 +1210,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
                 recordFindings={recordFindings}
                 recordRedactions={recordRedactions}
                 recordConflicts={recordConflicts}
+                userDisplayNames={userDisplayNames}
                 visibleParagraphIds={visibleParagraphIds}
                 focusedParagraphId={focusedParagraphId}
                 readOnly={readOnly}
@@ -879,6 +1233,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
                 recordTitle={activeRecord?.title ?? null}
                 projectedRecord={projectedRecord}
                 provenanceById={provenanceById}
+                userDisplayNames={userDisplayNames}
                 visibleParagraphIds={visibleParagraphIds}
                 focusedParagraphId={focusedParagraphId}
                 hiddenOnNarrow={narrowTab !== 'redacted'}
@@ -891,10 +1246,12 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
             {/* Bottom Compliance Tabs */}
             <ComplianceTabs
               bundle={bundle}
+              userDisplayNames={userDisplayNames}
               readOnly={readOnly}
               busy={busy}
               hiddenOnNarrow={narrowTab !== 'compliance'}
               onJumpToParagraph={handleJumpToParagraph}
+              onViewPrecedentCase={(key) => void handleSelectCase(key)}
               onPauseHold={handlePauseHold}
               onResumeHold={handleResumeHold}
               onGrantExtension={handleGrantExtension}
@@ -921,6 +1278,14 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         errorMessage={createError}
         onClose={() => setCreateOpen(false)}
         onSubmit={handleCreateCase}
+      />
+
+      <ResetDemoModal
+        open={resetDemoOpen}
+        entries={resetDemoEntries}
+        busy={busy}
+        onCancel={() => setResetDemoOpen(false)}
+        onConfirm={handleConfirmResetDemo}
       />
     </div>
   );

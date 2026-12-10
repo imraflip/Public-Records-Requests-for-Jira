@@ -21,6 +21,7 @@ import { handler } from '../../src/index';
 const EXPECTED_KEYS = [
   'ping',
   'getWorkspaceBootstrap',
+  'resolveUserDisplayNames',
   'createCase',
   'getCaseBundle',
   'getCaseSummary',
@@ -111,6 +112,8 @@ describe('envelope', () => {
       ['searchConfluencePages', { spaceId: 'ab' }],
       ['listConfluenceSpaces', { cursor: 7 }],
       ['getCaseBundle', 'PRR-1'],
+      ['resolveUserDisplayNames', { accountIds: 'bad' }],
+      ['resolveUserDisplayNames', { accountIds: ['bad/id'] }],
       ['seedRealisticDemo', {}],
       ['resetDemo', {}]
     ];

@@ -400,14 +400,53 @@ export async function getMyPermissions(target: PermissionTarget, keys: readonly 
   return out;
 }
 
-/** Reads only the time zone from the profile; any failure yields null so callers fall back. */
-export async function getMyTimeZone(): Promise<string | null> {
+/** Reads only time zone and display name from the profile; any failure yields nulls so callers fall back. */
+export async function getMyProfile(): Promise<{ timeZone: string | null; displayName: string | null }> {
   try {
     const res = await api.asUser().requestJira(route`/rest/api/3/myself`, { headers: ACCEPT_HEADERS });
-    if (!res.ok) return null;
-    const tz = asString(asRecord(await readJson(res))?.timeZone);
-    return tz !== null && tz.trim().length > 0 ? tz : null;
+    if (!res.ok) return { timeZone: null, displayName: null };
+    const body = asRecord(await readJson(res));
+    const tz = asString(body?.timeZone);
+    const name = asString(body?.displayName);
+    return {
+      timeZone: tz !== null && tz.trim().length > 0 ? tz : null,
+      displayName: name !== null && name.trim().length > 0 ? name.trim() : null
+    };
   } catch {
-    return null;
+    return { timeZone: null, displayName: null };
   }
+}
+
+/** Reads only the time zone from the profile; any failure yields null so callers fall back. */
+export async function getMyTimeZone(): Promise<string | null> {
+  const profile = await getMyProfile();
+  return profile.timeZone;
+}
+
+/**
+ * Resolves Jira display names for account IDs as the signed-in user (`read:jira-user`).
+ * Reads only `displayName`; avatar URLs, email addresses, and self links are never copied.
+ * Failed or inaccessible lookups are omitted so callers fall back safely.
+ */
+export async function getUserDisplayNames(accountIds: readonly string[]): Promise<Record<string, string>> {
+  const unique = [...new Set(accountIds.map((id) => id.trim()).filter((id) => id.length > 0))];
+  if (unique.length === 0) return {};
+  const entries = await Promise.all(
+    unique.map(async (accountId): Promise<[string, string] | null> => {
+      try {
+        const res = await api.asUser().requestJira(route`/rest/api/3/user?accountId=${accountId}`, { headers: ACCEPT_HEADERS });
+        if (!res.ok) return null;
+        const name = asString(asRecord(await readJson(res))?.displayName);
+        if (name === null || name.trim().length === 0) return null;
+        return [accountId, name.trim()];
+      } catch {
+        return null;
+      }
+    })
+  );
+  const out: Record<string, string> = {};
+  for (const entry of entries) {
+    if (entry !== null) out[entry[0]] = entry[1];
+  }
+  return out;
 }

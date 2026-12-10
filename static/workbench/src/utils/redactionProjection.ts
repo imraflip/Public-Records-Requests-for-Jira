@@ -76,7 +76,9 @@ export function collectSensitiveQuotes(
   extra: readonly string[] = []
 ): string[] {
   return [
-    ...redactions.filter((r) => r.humanDecision !== 'REJECTED').map((r) => r.exactQuote),
+    ...redactions
+      .filter((r) => r.humanDecision === 'UPHELD' || r.humanDecision === 'PENDING')
+      .map((r) => r.exactQuote),
     ...findings.filter((f) => f.status !== 'DISMISSED').map((f) => f.exactQuote),
     ...extra
   ];

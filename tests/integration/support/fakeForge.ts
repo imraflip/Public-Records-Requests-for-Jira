@@ -239,6 +239,8 @@ export const site = {
   permissions: { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true } as Record<string, boolean>,
   issuePermissionOverrides: new Map<string, Record<string, boolean>>(),
   timeZone: 'UTC' as string | null,
+  displayName: 'Officer One' as string | null,
+  users: new Map<string, { displayName: string }>(),
   deleteStatus: 204,
   transitions: [{ id: '21', name: 'Start review', to: { name: 'In Review' } }],
   transitionReply: { status: 204 } as FakeReply,
@@ -334,11 +336,39 @@ function installDefaultSite(): void {
     status: 200,
     body: {
       accountId: ACCOUNT_ID,
+      ...(site.displayName === null ? {} : { displayName: site.displayName }),
       emailAddress: 'officer@example.invalid',
       avatarUrls: { '48x48': 'https://example.invalid/me.png' },
       ...(site.timeZone === null ? {} : { timeZone: site.timeZone })
     }
   }));
+  on('jira', 'GET', /^\/rest\/api\/3\/user$/, (req) => {
+    const id = req.query.get('accountId') ?? '';
+    const found = site.users.get(id);
+    if (found !== undefined) {
+      return {
+        status: 200,
+        body: {
+          accountId: id,
+          displayName: found.displayName,
+          emailAddress: 'user@example.invalid',
+          avatarUrls: { '48x48': 'https://example.invalid/u.png' }
+        }
+      };
+    }
+    if (id === ACCOUNT_ID && site.displayName !== null) {
+      return {
+        status: 200,
+        body: {
+          accountId: id,
+          displayName: site.displayName,
+          emailAddress: 'officer@example.invalid',
+          avatarUrls: { '48x48': 'https://example.invalid/me.png' }
+        }
+      };
+    }
+    return { status: 404, body: { errorMessages: ['User does not exist'] } };
+  });
 
   on('confluence', 'GET', /^\/wiki\/api\/v2\/spaces$/, (req) => {
     if (site.confluenceStatus !== 200) return { status: site.confluenceStatus, body: {} };
@@ -397,6 +427,8 @@ export const forge = {
     site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true };
     site.issuePermissionOverrides.clear();
     site.timeZone = 'UTC';
+    site.displayName = 'Officer One';
+    site.users.clear();
     site.deleteStatus = 204;
     site.transitions = [{ id: '21', name: 'Start review', to: { name: 'In Review' } }];
     site.transitionReply = { status: 204 };

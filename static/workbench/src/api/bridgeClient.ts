@@ -48,6 +48,8 @@ import {
 
 export const WORKBENCH_MODULE_KEY = 'prr-workbench-project-page';
 export const ISSUE_PANEL_MODULE_KEY = 'prr-issue-compliance-panel';
+export const ROVO_AGENT_KEY = 'prr-officer-agent';
+export const ROVO_AGENT_NAME = 'Public Records Officer';
 export const REVISION_CONFLICT_MESSAGE =
   'This case changed since you loaded it. Reload the case and try again.';
 export const HOST_CONNECTION_ERROR_MESSAGE =
@@ -213,6 +215,81 @@ export function consumePreferredIssueKey(): string | null {
   return null;
 }
 
+export interface OpenRovoResult {
+  opened: boolean;
+  message?: string;
+}
+
+/**
+ * Checks whether Rovo is available on the host Jira site.
+ * In Forge mode, delegates to `@forge/bridge` `rovo.isEnabled()` inside a safe guard.
+ * In standalone preview mode, returns `true` unless `?rovo=false` is present.
+ */
+export async function isRovoEnabled(): Promise<boolean> {
+  if (detectedMode === 'standalone' && isTopLevelWindow()) {
+    return readSearchParams().get('rovo') !== 'false';
+  }
+  if (detectedMode === null && isTopLevelWindow()) {
+    return readSearchParams().get('rovo') !== 'false';
+  }
+  try {
+    const { rovo } = await loadForgeBridge();
+    if (!rovo || typeof rovo.isEnabled !== 'function') {
+      return false;
+    }
+    return Boolean(await rovo.isEnabled());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opens the Public Records Officer Rovo agent with a case-scoped prompt.
+ * Always guards `rovo.open(...)` behind `await isRovoEnabled()` so Jira sites
+ * without Rovo never throw or render broken actions.
+ */
+export async function openRovoOfficer(prompt: string): Promise<OpenRovoResult> {
+  const enabled = await isRovoEnabled();
+  if (!enabled) {
+    return {
+      opened: false,
+      message: 'Rovo is not enabled on this Jira site.'
+    };
+  }
+
+  if (detectedMode === 'standalone' && isTopLevelWindow()) {
+    return {
+      opened: true,
+      message: 'Preview mode: Public Records Officer opens in the Rovo sidebar when running in Jira Cloud.'
+    };
+  }
+
+  try {
+    const { rovo } = await loadForgeBridge();
+    if (!rovo || typeof rovo.open !== 'function') {
+      return {
+        opened: false,
+        message: 'Rovo sidebar bridge is unavailable in this host environment.'
+      };
+    }
+    await rovo.open({
+      type: 'forge',
+      agentKey: ROVO_AGENT_KEY,
+      agentName: ROVO_AGENT_NAME,
+      prompt
+    });
+    return { opened: true };
+  } catch (err) {
+    return {
+      opened: false,
+      message:
+        err instanceof Error && err.message.trim().length > 0
+          ? `Unable to open Public Records Officer: ${err.message.trim()}`
+          : 'Unable to open Public Records Officer in Rovo.'
+    };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Core invocation dispatch
 // ---------------------------------------------------------------------------
@@ -252,6 +329,10 @@ async function callResolver<T>(
 export const prrApi = {
   getWorkspaceBootstrap(): Promise<ResolverResult<WorkspaceBootstrap>> {
     return callResolver<WorkspaceBootstrap>('getWorkspaceBootstrap', {});
+  },
+
+  resolveUserDisplayNames(accountIds: string[]): Promise<ResolverResult<{ users: Record<string, string> }>> {
+    return callResolver<{ users: Record<string, string> }>('resolveUserDisplayNames', { accountIds });
   },
 
   createCase(payload: CreateCasePayload): Promise<ResolverResult<CaseBundleView>> {
@@ -544,6 +625,24 @@ function computeStandaloneClock(c: PrrCase): ClockSnapshot {
   };
 }
 
+function standaloneLuhnValid(digits: string): boolean {
+  if (digits.length === 0) return false;
+  let sum = 0;
+  let dbl = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    const c = digits.charCodeAt(i) - 48;
+    if (c < 0 || c > 9) return false;
+    let v = c;
+    if (dbl) {
+      v *= 2;
+      if (v > 9) v -= 9;
+    }
+    sum += v;
+    dbl = !dbl;
+  }
+  return sum % 10 === 0;
+}
+
 function scanStandalonePii(record: ResponsiveRecord): PiiFinding[] {
   const findings: PiiFinding[] = [];
   const patterns: Array<{ type: PiiType; regex: RegExp; code: ExemptionCode }> = [
@@ -554,11 +653,6 @@ function scanStandalonePii(record: ResponsiveRecord): PiiFinding[] {
       type: 'STREET_ADDRESS',
       regex: /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace)\.?(?:\s*(?:#|Apt|Suite|Ste|Unit)\s*[A-Za-z0-9-]+)?\b/gi,
       code: 'b(6)'
-    },
-    {
-      type: 'ACCOUNT_NUMBER',
-      regex: /(?:Account|Acct|Routing|Policy|Card|Member|Bank)\s*(?:#|No\.?|Number)?\s*[:#-]?\s*[A-Z0-9][A-Z0-9-]{5,19}\b/gi,
-      code: 'b(4)'
     }
   ];
 
@@ -577,6 +671,42 @@ function scanStandalonePii(record: ResponsiveRecord): PiiFinding[] {
         });
         match = spec.regex.exec(p.text);
       }
+    }
+    const accountRe =
+      /(Account|Acct|Routing|Policy|Card|Member|Bank)(?:\s+Ending(?:\s+in)?(?:\s*[:#-])?\s*([A-Z0-9][A-Z0-9-]{3,19})|(?:\s*(?:#|No\.?|Number))?(?:\s*[:#-])?\s*(?=[A-Z0-9-]{0,19}\d)([A-Z0-9][A-Z0-9-]{5,19}))\b/gi;
+    let accMatch = accountRe.exec(p.text);
+    while (accMatch !== null) {
+      const anchor = accMatch[1] ?? '';
+      const idToken = accMatch[2] ?? accMatch[3];
+      const digitCount = idToken ? idToken.replace(/\D+/g, '').length : 0;
+      if (!idToken || digitCount < 4) {
+        accountRe.lastIndex = accMatch.index + Math.max(1, anchor.length);
+      } else {
+        const end = accMatch.index + accMatch[0].length;
+        raw.push({
+          start: end - idToken.length,
+          end,
+          type: 'ACCOUNT_NUMBER',
+          quote: idToken,
+          code: 'b(4)'
+        });
+      }
+      accMatch = accountRe.exec(p.text);
+    }
+    const cardRe = /\b(?:\d[ -]?){12,18}\d\b/g;
+    let cardMatch = cardRe.exec(p.text);
+    while (cardMatch !== null) {
+      const digits = cardMatch[0].replace(/\D+/g, '');
+      if (digits.length >= 13 && digits.length <= 19 && standaloneLuhnValid(digits)) {
+        raw.push({
+          start: cardMatch.index,
+          end: cardMatch.index + cardMatch[0].length,
+          type: 'PAYMENT_CARD',
+          quote: cardMatch[0],
+          code: 'b(6)'
+        });
+      }
+      cardMatch = cardRe.exec(p.text);
     }
     raw.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
     const chosen: typeof raw = [];
@@ -601,6 +731,140 @@ function scanStandalonePii(record: ResponsiveRecord): PiiFinding[] {
     });
   }
   return findings;
+}
+
+function reconcileStandaloneCoveredSpan(
+  data: StandaloneCaseData,
+  upheld: RedactionItem,
+  nowIso: string
+): void {
+  const sameSpan = (item: { recordId: string; paragraphId: string; startOffset: number; endOffset: number }): boolean =>
+    item.recordId === upheld.recordId &&
+    item.paragraphId === upheld.paragraphId &&
+    item.startOffset === upheld.startOffset &&
+    item.endOffset === upheld.endOffset;
+
+  data.findings = data.findings.map((f) => {
+    if (f.status !== 'DETECTED' || !sameSpan(f)) return f;
+    if (f.id === upheld.sourceFindingId) {
+      const next: PiiFinding = {
+        ...f,
+        status: 'CONVERTED_TO_REDACTION',
+        resolvedBy: 'officer-demo-1',
+        resolvedAt: nowIso
+      };
+      delete next.coveredByRedactionId;
+      delete next.resolutionNote;
+      return next;
+    }
+    return {
+      ...f,
+      status: 'COVERED_BY_REDACTION',
+      resolvedBy: 'officer-demo-1',
+      resolvedAt: nowIso,
+      coveredByRedactionId: upheld.id,
+      resolutionNote: `Covered by upheld ${upheld.exemptionCode} redaction (${upheld.id}).`
+    };
+  });
+  data.redactions = data.redactions.map((r) =>
+    r.id !== upheld.id && r.humanDecision === 'PENDING' && sameSpan(r)
+      ? {
+          ...r,
+          humanDecision: 'SUPERSEDED',
+          decidedBy: 'officer-demo-1',
+          decidedAt: nowIso,
+          supersededByRedactionId: upheld.id,
+          decisionNote: `Superseded by upheld ${upheld.exemptionCode} redaction (${upheld.id}).`
+        }
+      : r
+  );
+}
+
+function reopenStandaloneUncoveredSpan(
+  data: StandaloneCaseData,
+  rejected: RedactionItem,
+  nowIso: string
+): void {
+  const findReplacement = (target: {
+    recordId: string;
+    paragraphId: string;
+    startOffset: number;
+    endOffset: number;
+  }): RedactionItem | undefined =>
+    data.redactions.find(
+      (r) =>
+        r.id !== rejected.id &&
+        r.humanDecision === 'UPHELD' &&
+        r.recordId === target.recordId &&
+        r.paragraphId === target.paragraphId &&
+        r.startOffset === target.startOffset &&
+        r.endOffset === target.endOffset
+    );
+
+  data.findings = data.findings.map((f) => {
+    const linkedAsCovered = f.status === 'COVERED_BY_REDACTION' && f.coveredByRedactionId === rejected.id;
+    const linkedAsConverted =
+      f.status === 'CONVERTED_TO_REDACTION' &&
+      (f.id === rejected.sourceFindingId || f.coveredByRedactionId === rejected.id);
+    if (!linkedAsCovered && !linkedAsConverted) return f;
+
+    const replacement = findReplacement(f);
+    if (replacement !== undefined) {
+      if (replacement.sourceFindingId === f.id) {
+        const next: PiiFinding = {
+          ...f,
+          status: 'CONVERTED_TO_REDACTION',
+          resolvedBy: replacement.decidedBy ?? 'officer-demo-1',
+          resolvedAt: replacement.decidedAt ?? nowIso
+        };
+        delete next.coveredByRedactionId;
+        delete next.resolutionNote;
+        return next;
+      }
+      return {
+        ...f,
+        status: 'COVERED_BY_REDACTION',
+        resolvedBy: replacement.decidedBy ?? 'officer-demo-1',
+        resolvedAt: replacement.decidedAt ?? nowIso,
+        coveredByRedactionId: replacement.id,
+        resolutionNote: `Covered by upheld ${replacement.exemptionCode} redaction (${replacement.id}).`
+      };
+    }
+
+    const reopened: PiiFinding = { ...f, status: 'DETECTED' };
+    delete reopened.resolvedBy;
+    delete reopened.resolvedAt;
+    delete reopened.coveredByRedactionId;
+    delete reopened.resolutionNote;
+    return reopened;
+  });
+
+  data.redactions = data.redactions.map((r) => {
+    const linkedAsSuperseded =
+      r.id !== rejected.id &&
+      r.humanDecision === 'SUPERSEDED' &&
+      (r.supersededByRedactionId === rejected.id ||
+        (r.supersededByRedactionId === undefined &&
+          typeof r.decisionNote === 'string' &&
+          r.decisionNote.includes(`(${rejected.id})`)));
+    if (!linkedAsSuperseded) return r;
+
+    const replacement = findReplacement(r);
+    if (replacement !== undefined) {
+      return {
+        ...r,
+        supersededByRedactionId: replacement.id,
+        decisionNote: `Superseded by upheld ${replacement.exemptionCode} redaction (${replacement.id}).`
+      };
+    }
+
+    const reopened: RedactionItem = { ...r, humanDecision: 'PENDING' };
+    delete reopened.decidedBy;
+    delete reopened.decidedAt;
+    delete reopened.decisionNote;
+    delete reopened.supersededByRedactionId;
+    return reopened;
+  });
 }
 
 function recomputeStandaloneConflicts(data: StandaloneCaseData): void {
@@ -1237,12 +1501,15 @@ function handleStandaloneResolver<T>(
 
   switch (key) {
     case 'getWorkspaceBootstrap': {
+      const params = readSearchParams();
+      const isViewer = params.get('viewer') === 'true';
       const sortedCases = [...STANDALONE_STATE.cases.values()]
         .sort((a, b) => issueSortNumber(a.case.issueKey) - issueSortNumber(b.case.issueKey))
         .map(toSummaryView);
       const bootstrap: WorkspaceBootstrap = {
         projectKey: 'PRR',
-        currentUser: { accountId: 'officer-demo-1', timeZone: 'UTC' },
+        currentUser: { accountId: 'officer-demo-1', displayName: 'Jordan Clerk', timeZone: 'UTC' },
+        permissions: { canEdit: !isViewer, canCreate: !isViewer },
         confluence: STANDALONE_STATE.confluence,
         cases: sortedCases,
         demo: {
@@ -1251,6 +1518,17 @@ function handleStandaloneResolver<T>(
         }
       };
       return { ok: true, data: bootstrap as T };
+    }
+
+    case 'resolveUserDisplayNames': {
+      const ids = Array.isArray(payload.accountIds) ? payload.accountIds : [];
+      const users: Record<string, string> = {};
+      for (const id of ids) {
+        if (id === 'officer-demo-1' || id === 'acct-officer-1') {
+          users[id] = 'Jordan Clerk';
+        }
+      }
+      return { ok: true, data: { users } as T };
     }
 
     case 'getCaseBundle': {
@@ -1559,6 +1837,7 @@ function handleStandaloneResolver<T>(
             ? { ...f, status: 'CONVERTED_TO_REDACTION', resolvedBy: 'officer-demo-1', resolvedAt: nowIso }
             : f
         );
+        reconcileStandaloneCoveredSpan(check.data, newItem, nowIso);
       } else {
         const note = String(payload.dismissalNote ?? '').trim();
         if (note.length < MIN_ACK_NOTE_LENGTH) {
@@ -1667,6 +1946,7 @@ function handleStandaloneResolver<T>(
         decidedAt: nowIso
       };
       check.data.redactions = [...check.data.redactions, item];
+      reconcileStandaloneCoveredSpan(check.data, item, nowIso);
       recomputeStandaloneConflicts(check.data);
       check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
       return { ok: true, data: toBundleView(check.data) as T };
@@ -1682,6 +1962,17 @@ function handleStandaloneResolver<T>(
       const item = check.data.redactions.find((r) => r.id === redactionId && r.recordId === recordId);
       if (!item) {
         return { ok: false, errorCode: 'REDACTION_NOT_FOUND', message: 'The redaction is not part of this record.' };
+      }
+      if (
+        item.humanDecision === 'SUPERSEDED' ||
+        (item.humanDecision === 'UPHELD' && decision === 'UPHELD') ||
+        (item.humanDecision === 'REJECTED' && decision === 'REJECTED')
+      ) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_STATUS_TRANSITION',
+          message: `A ${item.humanDecision} redaction cannot be marked ${decision}.`
+        };
       }
       const finalCode = (payload.exemptionCode as ExemptionCode | undefined) ?? item.exemptionCode;
       const finalRationale =
@@ -1728,6 +2019,11 @@ function handleStandaloneResolver<T>(
       else delete updated.decisionNote;
 
       check.data.redactions = check.data.redactions.map((r) => (r.id === item.id ? updated : r));
+      if (decision === 'UPHELD') {
+        reconcileStandaloneCoveredSpan(check.data, updated, nowIso);
+      } else if (item.humanDecision === 'UPHELD' && decision === 'REJECTED') {
+        reopenStandaloneUncoveredSpan(check.data, updated, nowIso);
+      }
       recomputeStandaloneConflicts(check.data);
       check.data.case = { ...check.data.case, revision: check.data.case.revision + 1 };
       return { ok: true, data: toBundleView(check.data) as T };

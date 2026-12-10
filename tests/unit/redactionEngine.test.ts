@@ -3,9 +3,11 @@ import { normalizeRecord } from '../../src/domain/normalizer';
 import {
   computeRedactedOutputText,
   projectRedactedRecord,
+  reconcileCoveredSpan,
+  reopenUncoveredSpan,
   verifyVerbatimQuote
 } from '../../src/domain/redactionEngine';
-import type { ExemptionCode, HumanDecision, RedactionItem, ResponsiveRecord } from '../../src/domain/types';
+import type { ExemptionCode, HumanDecision, PiiFinding, RedactionItem, ResponsiveRecord } from '../../src/domain/types';
 
 function makeRecord(recordId: string, rawText: string): ResponsiveRecord {
   const res = normalizeRecord({
@@ -203,5 +205,156 @@ describe('computeRedactedOutputText', () => {
     expect(computeRedactedOutputText([b, a], items)).toBe(expected);
     expect(computeRedactedOutputText([a, b], items)).toBe(expected);
     expect(computeRedactedOutputText([], items)).toBe('');
+  });
+});
+
+describe('reconcileCoveredSpan and reopenUncoveredSpan', () => {
+  const rec = makeRecord('rec-cccccccccccccccc', 'Inspector SSN 412-55-8192 appeared in the report.');
+  const startOffset = rec.paragraphs[0]!.text.indexOf('412-55-8192');
+  const endOffset = startOffset + '412-55-8192'.length;
+
+  function makeFinding(status: PiiFinding['status'] = 'DETECTED'): PiiFinding {
+    return {
+      id: 'pii-ssn-1',
+      recordId: rec.recordId,
+      paragraphId: 'P-01',
+      piiType: 'SSN',
+      exactQuote: '412-55-8192',
+      startOffset,
+      endOffset,
+      suggestedExemptionCode: 'b(6)',
+      status
+    };
+  }
+
+  it('reopens covered findings and superseded proposals when the sole upheld redaction is rejected', () => {
+    const manual = { ...redaction(rec, 'P-01', '412-55-8192', 'UPHELD', 'b(6)'), id: 'red-man-1' };
+    const rovo = { ...redaction(rec, 'P-01', '412-55-8192', 'PENDING', 'b(6)'), id: 'red-rovo-1', source: 'ROVO_AGENT' as const };
+    const dismissed: PiiFinding = {
+      ...makeFinding('DISMISSED'),
+      id: 'pii-dismissed',
+      resolvedBy: 'acct-1',
+      resolvedAt: '2025-03-04T00:00:00Z',
+      dismissalNote: 'Reviewed and confirmed not sensitive.'
+    };
+
+    const reconciled = reconcileCoveredSpan({
+      upheld: manual,
+      findingsForRecord: [makeFinding('DETECTED'), dismissed],
+      redactionsForRecord: [manual, rovo],
+      actorAccountId: 'acct-1',
+      nowIso: '2025-03-05T00:00:00Z'
+    });
+    expect(reconciled.findings[0]).toMatchObject({ status: 'COVERED_BY_REDACTION', coveredByRedactionId: 'red-man-1' });
+    expect(reconciled.findings[1]).toEqual(dismissed);
+    expect(reconciled.redactions[1]).toMatchObject({ humanDecision: 'SUPERSEDED', supersededByRedactionId: 'red-man-1' });
+
+    const rejectedManual: RedactionItem = { ...manual, humanDecision: 'REJECTED', decidedBy: 'acct-1', decidedAt: '2025-03-06T00:00:00Z' };
+    const reopened = reopenUncoveredSpan({
+      rejected: rejectedManual,
+      findingsForRecord: reconciled.findings,
+      redactionsForRecord: [rejectedManual, reconciled.redactions[1]!],
+      actorAccountId: 'acct-1',
+      nowIso: '2025-03-06T00:00:00Z'
+    });
+    expect(reopened.reopenedFindingsCount).toBe(1);
+    expect(reopened.reopenedProposalsCount).toBe(1);
+    expect(reopened.findings[0]).toEqual(makeFinding('DETECTED'));
+    expect(reopened.findings[1]).toEqual(dismissed);
+    expect(reopened.redactions[1]).toMatchObject({ id: 'red-rovo-1', humanDecision: 'PENDING' });
+    expect(reopened.redactions[1]!.decidedBy).toBeUndefined();
+    expect(reopened.redactions[1]!.decidedAt).toBeUndefined();
+    expect(reopened.redactions[1]!.decisionNote).toBeUndefined();
+    expect(reopened.redactions[1]!.supersededByRedactionId).toBeUndefined();
+  });
+
+  it('reopens a CONVERTED_TO_REDACTION finding via sourceFindingId and also handles legacy decisionNote superseded links', () => {
+    const convertedFinding: PiiFinding = {
+      ...makeFinding('CONVERTED_TO_REDACTION'),
+      resolvedBy: 'acct-1',
+      resolvedAt: '2025-03-05T00:00:00Z'
+    };
+    const convertedRedaction: RedactionItem = {
+      ...redaction(rec, 'P-01', '412-55-8192', 'REJECTED', 'b(6)'),
+      id: 'red-conv-1',
+      source: 'PII_RADAR',
+      sourceFindingId: convertedFinding.id
+    };
+    const legacySuperseded: RedactionItem = {
+      ...redaction(rec, 'P-01', '412-55-8192', 'SUPERSEDED', 'b(6)'),
+      id: 'red-legacy-1',
+      source: 'ROVO_AGENT',
+      decidedBy: 'acct-1',
+      decidedAt: '2025-03-05T00:00:00Z',
+      decisionNote: 'Superseded by upheld b(6) redaction (red-conv-1).'
+    };
+
+    const reopened = reopenUncoveredSpan({
+      rejected: convertedRedaction,
+      findingsForRecord: [convertedFinding],
+      redactionsForRecord: [convertedRedaction, legacySuperseded],
+      actorAccountId: 'acct-1',
+      nowIso: '2025-03-06T00:00:00Z'
+    });
+    expect(reopened.findings[0]).toEqual(makeFinding('DETECTED'));
+    expect(reopened.redactions[1]).toMatchObject({ id: 'red-legacy-1', humanDecision: 'PENDING' });
+    expect(reopened.redactions[1]!.decidedBy).toBeUndefined();
+    expect(reopened.redactions[1]!.decisionNote).toBeUndefined();
+  });
+
+  it('re-points coverage instead of reopening when another UPHELD redaction still covers the exact same span', () => {
+    const first = { ...redaction(rec, 'P-01', '412-55-8192', 'UPHELD', 'b(6)'), id: 'red-up-1', decidedBy: 'acct-1', decidedAt: '2025-03-05T00:00:00Z' };
+    const second = { ...redaction(rec, 'P-01', '412-55-8192', 'UPHELD', 'STATE-PII'), id: 'red-up-2', decidedBy: 'acct-2', decidedAt: '2025-03-05T01:00:00Z' };
+    const superseded: RedactionItem = {
+      ...redaction(rec, 'P-01', '412-55-8192', 'SUPERSEDED', 'b(6)'),
+      id: 'red-sup-1',
+      source: 'ROVO_AGENT',
+      decidedBy: 'acct-1',
+      decidedAt: '2025-03-05T00:00:00Z',
+      supersededByRedactionId: first.id,
+      decisionNote: 'Superseded by upheld b(6) redaction (red-up-1).'
+    };
+    const coveredFinding: PiiFinding = {
+      ...makeFinding('COVERED_BY_REDACTION'),
+      resolvedBy: 'acct-1',
+      resolvedAt: '2025-03-05T00:00:00Z',
+      coveredByRedactionId: first.id,
+      resolutionNote: 'Covered by upheld b(6) redaction (red-up-1).'
+    };
+
+    const rejectedFirst: RedactionItem = { ...first, humanDecision: 'REJECTED' };
+    const afterFirstUndo = reopenUncoveredSpan({
+      rejected: rejectedFirst,
+      findingsForRecord: [coveredFinding],
+      redactionsForRecord: [rejectedFirst, second, superseded],
+      actorAccountId: 'acct-1',
+      nowIso: '2025-03-06T00:00:00Z'
+    });
+    expect(afterFirstUndo.reopenedFindingsCount).toBe(0);
+    expect(afterFirstUndo.reopenedProposalsCount).toBe(0);
+    expect(afterFirstUndo.findings[0]).toMatchObject({
+      status: 'COVERED_BY_REDACTION',
+      coveredByRedactionId: 'red-up-2',
+      resolutionNote: 'Covered by upheld STATE-PII redaction (red-up-2).'
+    });
+    expect(afterFirstUndo.redactions[2]).toMatchObject({
+      humanDecision: 'SUPERSEDED',
+      supersededByRedactionId: 'red-up-2',
+      decisionNote: 'Superseded by upheld STATE-PII redaction (red-up-2).'
+    });
+
+    // Undoing the second remaining upheld redaction now reopens both.
+    const rejectedSecond: RedactionItem = { ...second, humanDecision: 'REJECTED' };
+    const afterSecondUndo = reopenUncoveredSpan({
+      rejected: rejectedSecond,
+      findingsForRecord: afterFirstUndo.findings,
+      redactionsForRecord: [rejectedFirst, rejectedSecond, afterFirstUndo.redactions[2]!],
+      actorAccountId: 'acct-1',
+      nowIso: '2025-03-06T01:00:00Z'
+    });
+    expect(afterSecondUndo.reopenedFindingsCount).toBe(1);
+    expect(afterSecondUndo.reopenedProposalsCount).toBe(1);
+    expect(afterSecondUndo.findings[0]).toEqual(makeFinding('DETECTED'));
+    expect(afterSecondUndo.redactions[2]).toMatchObject({ id: 'red-sup-1', humanDecision: 'PENDING' });
   });
 });

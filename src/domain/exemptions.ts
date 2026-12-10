@@ -61,7 +61,7 @@ export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
     'b(6)',
     'Personal Privacy',
     'Personnel/medical/similar files whose disclosure invades personal privacy',
-    ['SSN', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
+    ['SSN', 'PAYMENT_CARD', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
   ),
   def(
     'b(7)(A)',

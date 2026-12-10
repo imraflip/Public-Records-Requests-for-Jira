@@ -2,7 +2,7 @@
  * Verbatim quote verification and leak-closed redacted projection.
  * Redacted segments never carry source text, offsets-to-text, or quote digests.
  */
-import type { ExemptionCode, RedactionItem, ResponsiveRecord } from './types';
+import type { ExemptionCode, PiiFinding, RedactionItem, ResponsiveRecord } from './types';
 import { sanitizeText } from './normalizer';
 
 // ---------------------------------------------------------------------------
@@ -172,4 +172,194 @@ export function computeRedactedOutputText(records: readonly ResponsiveRecord[], 
       return `## ${record.recordId}\n` + projected.paragraphs.map((p) => `${p.id}: ${p.text}`).join('\n');
     })
     .join('\n\n');
+}
+
+// ---------------------------------------------------------------------------
+// Identical-span reconciliation when a redaction becomes UPHELD
+// ---------------------------------------------------------------------------
+
+export interface SpanReconciliationResult {
+  findings: PiiFinding[];
+  findingsChanged: boolean;
+  redactions: RedactionItem[];
+  redactionsChanged: boolean;
+}
+
+/**
+ * When a redaction on a span becomes UPHELD, auto-resolves any still-DETECTED PII
+ * findings on the exact same span as COVERED_BY_REDACTION and marks any other
+ * PENDING proposals on that exact same span as SUPERSEDED, each with a quote-free
+ * audit note.
+ */
+export function reconcileCoveredSpan(input: {
+  upheld: RedactionItem;
+  findingsForRecord: readonly PiiFinding[];
+  redactionsForRecord: readonly RedactionItem[];
+  actorAccountId: string;
+  nowIso: string;
+}): SpanReconciliationResult {
+  const { upheld, findingsForRecord, redactionsForRecord, actorAccountId, nowIso } = input;
+  const sameSpan = (item: { recordId: string; paragraphId: string; startOffset: number; endOffset: number }): boolean =>
+    item.recordId === upheld.recordId &&
+    item.paragraphId === upheld.paragraphId &&
+    item.startOffset === upheld.startOffset &&
+    item.endOffset === upheld.endOffset;
+
+  let findingsChanged = false;
+  const findings = findingsForRecord.map((f): PiiFinding => {
+    if (f.status !== 'DETECTED' || !sameSpan(f)) return f;
+    findingsChanged = true;
+    if (f.id === upheld.sourceFindingId) {
+      const next: PiiFinding = {
+        ...f,
+        status: 'CONVERTED_TO_REDACTION',
+        resolvedBy: actorAccountId,
+        resolvedAt: nowIso
+      };
+      delete next.coveredByRedactionId;
+      delete next.resolutionNote;
+      return next;
+    }
+    return {
+      ...f,
+      status: 'COVERED_BY_REDACTION',
+      resolvedBy: actorAccountId,
+      resolvedAt: nowIso,
+      coveredByRedactionId: upheld.id,
+      resolutionNote: `Covered by upheld ${upheld.exemptionCode} redaction (${upheld.id}).`
+    };
+  });
+
+  let redactionsChanged = false;
+  const redactions = redactionsForRecord.map((r): RedactionItem => {
+    if (r.id === upheld.id || r.humanDecision !== 'PENDING' || !sameSpan(r)) return r;
+    redactionsChanged = true;
+    return {
+      ...r,
+      humanDecision: 'SUPERSEDED',
+      decidedBy: actorAccountId,
+      decidedAt: nowIso,
+      supersededByRedactionId: upheld.id,
+      decisionNote: `Superseded by upheld ${upheld.exemptionCode} redaction (${upheld.id}).`
+    };
+  });
+
+  return { findings, findingsChanged, redactions, redactionsChanged };
+}
+
+export interface SpanReopenResult extends SpanReconciliationResult {
+  reopenedFindingsCount: number;
+  reopenedProposalsCount: number;
+}
+
+/**
+ * When an UPHELD redaction moves to REJECTED, reopens any PII finding it covered or
+ * converted and any proposal it superseded unless another UPHELD redaction still covers
+ * the exact same span (in which case coverage is re-pointed to that remaining redaction).
+ */
+export function reopenUncoveredSpan(input: {
+  rejected: RedactionItem;
+  findingsForRecord: readonly PiiFinding[];
+  redactionsForRecord: readonly RedactionItem[];
+  actorAccountId: string;
+  nowIso: string;
+}): SpanReopenResult {
+  const { rejected, findingsForRecord, redactionsForRecord, actorAccountId, nowIso } = input;
+  const findReplacement = (target: {
+    recordId: string;
+    paragraphId: string;
+    startOffset: number;
+    endOffset: number;
+  }): RedactionItem | undefined =>
+    redactionsForRecord.find(
+      (r) =>
+        r.id !== rejected.id &&
+        r.humanDecision === 'UPHELD' &&
+        r.recordId === target.recordId &&
+        r.paragraphId === target.paragraphId &&
+        r.startOffset === target.startOffset &&
+        r.endOffset === target.endOffset
+    );
+
+  let findingsChanged = false;
+  let reopenedFindingsCount = 0;
+  const findings = findingsForRecord.map((f): PiiFinding => {
+    const linkedAsCovered = f.status === 'COVERED_BY_REDACTION' && f.coveredByRedactionId === rejected.id;
+    const linkedAsConverted =
+      f.status === 'CONVERTED_TO_REDACTION' &&
+      (f.id === rejected.sourceFindingId || f.coveredByRedactionId === rejected.id);
+    if (!linkedAsCovered && !linkedAsConverted) return f;
+
+    findingsChanged = true;
+    const replacement = findReplacement(f);
+    if (replacement !== undefined) {
+      if (replacement.sourceFindingId === f.id) {
+        const next: PiiFinding = {
+          ...f,
+          status: 'CONVERTED_TO_REDACTION',
+          resolvedBy: replacement.decidedBy ?? actorAccountId,
+          resolvedAt: replacement.decidedAt ?? nowIso
+        };
+        delete next.coveredByRedactionId;
+        delete next.resolutionNote;
+        return next;
+      }
+      return {
+        ...f,
+        status: 'COVERED_BY_REDACTION',
+        resolvedBy: replacement.decidedBy ?? actorAccountId,
+        resolvedAt: replacement.decidedAt ?? nowIso,
+        coveredByRedactionId: replacement.id,
+        resolutionNote: `Covered by upheld ${replacement.exemptionCode} redaction (${replacement.id}).`
+      };
+    }
+
+    reopenedFindingsCount += 1;
+    const reopened: PiiFinding = { ...f, status: 'DETECTED' };
+    delete reopened.resolvedBy;
+    delete reopened.resolvedAt;
+    delete reopened.coveredByRedactionId;
+    delete reopened.resolutionNote;
+    return reopened;
+  });
+
+  let redactionsChanged = false;
+  let reopenedProposalsCount = 0;
+  const redactions = redactionsForRecord.map((r): RedactionItem => {
+    const linkedAsSuperseded =
+      r.id !== rejected.id &&
+      r.humanDecision === 'SUPERSEDED' &&
+      (r.supersededByRedactionId === rejected.id ||
+        (r.supersededByRedactionId === undefined &&
+          typeof r.decisionNote === 'string' &&
+          r.decisionNote.includes(`(${rejected.id})`)));
+    if (!linkedAsSuperseded) return r;
+
+    redactionsChanged = true;
+    const replacement = findReplacement(r);
+    if (replacement !== undefined) {
+      return {
+        ...r,
+        supersededByRedactionId: replacement.id,
+        decisionNote: `Superseded by upheld ${replacement.exemptionCode} redaction (${replacement.id}).`
+      };
+    }
+
+    reopenedProposalsCount += 1;
+    const reopened: RedactionItem = { ...r, humanDecision: 'PENDING' };
+    delete reopened.decidedBy;
+    delete reopened.decidedAt;
+    delete reopened.decisionNote;
+    delete reopened.supersededByRedactionId;
+    return reopened;
+  });
+
+  return {
+    findings,
+    findingsChanged,
+    redactions,
+    redactionsChanged,
+    reopenedFindingsCount,
+    reopenedProposalsCount
+  };
 }

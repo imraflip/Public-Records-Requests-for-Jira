@@ -15,11 +15,16 @@ export interface LedgerHeaderProps {
   bundle: CaseBundleView | null;
   busy: boolean;
   demoSeeded: boolean;
+  rovoAvailable: boolean;
+  canEdit: boolean;
+  canCreate: boolean;
   onSelectCase: (issueKey: string) => void;
   onOpenCreateCase: () => void;
   onTransitionStatus: (to: CaseStatus) => void;
   onSeedDemo: () => void;
   onResetDemo: () => void;
+  onOpenRovo: () => void;
+  onRefreshCase: () => void;
 }
 
 export function statusLozengeClass(status: CaseStatus): string {
@@ -77,16 +82,22 @@ export function LedgerHeader({
   bundle,
   busy,
   demoSeeded,
+  rovoAvailable,
+  canEdit,
+  canCreate,
   onSelectCase,
   onOpenCreateCase,
   onTransitionStatus,
   onSeedDemo,
-  onResetDemo
+  onResetDemo,
+  onOpenRovo,
+  onRefreshCase
 }: LedgerHeaderProps): React.ReactElement {
   const activeCase = bundle?.case ?? null;
   const sealed = activeCase ? isSealedStatus(activeCase.status) : false;
   const lockedForRelease = activeCase?.status === 'READY_FOR_RELEASE';
   const blockingGateCount = bundle ? bundle.gates.gates.filter((g) => !g.passed).length : 0;
+  const awaitingFinalSeal = bundle ? !bundle.gates.passed && bundle.gates.preReleasePassed : false;
 
   return (
     <header className="prr-header">
@@ -121,28 +132,32 @@ export function LedgerHeader({
         </div>
 
         <div className="prr-header-right">
-          <button
-            type="button"
-            className="prr-btn prr-btn-primary"
-            onClick={onOpenCreateCase}
-            disabled={busy}
-          >
-            <PrrIcon name="add" label="" />
-            New PRR Case
-          </button>
+          {canCreate ? (
+            <button
+              type="button"
+              className="prr-btn prr-btn-primary"
+              onClick={onOpenCreateCase}
+              disabled={busy}
+            >
+              <PrrIcon name="add" label="" />
+              New PRR Case
+            </button>
+          ) : null}
 
-          <button
-            type="button"
-            className="prr-btn"
-            onClick={onSeedDemo}
-            disabled={busy}
-            title="Create or reuse the 3 synthetic public-records demonstration cases"
-          >
-            <PrrIcon name="refresh" label="" />
-            Seed Realistic Demo
-          </button>
+          {canCreate ? (
+            <button
+              type="button"
+              className="prr-btn"
+              onClick={onSeedDemo}
+              disabled={busy}
+              title="Create or reuse the 3 synthetic public-records demonstration cases"
+            >
+              <PrrIcon name="refresh" label="" />
+              Seed Realistic Demo
+            </button>
+          ) : null}
 
-          {demoSeeded ? (
+          {demoSeeded && canEdit ? (
             <button
               type="button"
               className="prr-btn"
@@ -181,20 +196,57 @@ export function LedgerHeader({
               </span>
 
               <span
+                data-testid="header-gate-chip"
                 className={
                   bundle.gates.passed
                     ? 'prr-lozenge prr-lozenge-success'
-                    : 'prr-lozenge prr-lozenge-danger'
+                    : awaitingFinalSeal
+                      ? 'prr-lozenge prr-lozenge-neutral'
+                      : 'prr-lozenge prr-lozenge-danger'
                 }
               >
                 <PrrIcon
                   name={bundle.gates.passed ? 'lock-unlocked' : 'lock-locked'}
-                  label={bundle.gates.passed ? 'Closure gate passed' : 'Closure gate locked'}
+                  label={
+                    bundle.gates.passed
+                      ? 'Closure gate passed'
+                      : awaitingFinalSeal
+                        ? 'Awaiting final seal'
+                        : 'Closure gate locked'
+                  }
                 />
                 {bundle.gates.passed
                   ? 'All 6 Gates Passed'
-                  : `Gate: ${blockingGateCount} Blocking`}
+                  : awaitingFinalSeal
+                    ? 'Awaiting final seal'
+                    : `Gate: ${blockingGateCount} Blocking`}
               </span>
+
+              {rovoAvailable ? (
+                <button
+                  type="button"
+                  className="prr-btn prr-btn-sm"
+                  data-testid="ask-rovo-btn"
+                  onClick={onOpenRovo}
+                  disabled={busy}
+                  title="Open Public Records Officer in Rovo to analyze FOIA exemptions and cross-case precedents"
+                >
+                  <PrrIcon name="ai-agent" label="Public Records Officer" />
+                  Ask Public Records Officer
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                className="prr-btn prr-btn-sm"
+                data-testid="refresh-case-btn"
+                onClick={onRefreshCase}
+                disabled={busy}
+                title="Reload this case to pull in newly proposed Rovo redactions or updates"
+              >
+                <PrrIcon name="refresh" label="" />
+                Refresh Case
+              </button>
 
               {(activeCase.status === 'INTAKE' || activeCase.status === 'GATHERING') && (
                 <button

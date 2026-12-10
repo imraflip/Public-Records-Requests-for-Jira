@@ -545,7 +545,10 @@ export interface BundleRevisions {
   conflicts: number;
 }
 
-function compareRecordIds(a: ResponsiveRecord, b: ResponsiveRecord): number {
+function compareRecordsByIngestionOrder(a: ResponsiveRecord, b: ResponsiveRecord): number {
+  if (a.importedAt !== b.importedAt) {
+    return a.importedAt < b.importedAt ? -1 : 1;
+  }
   return a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0;
 }
 
@@ -567,7 +570,7 @@ export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBu
     const fetched = await batchGetAll<ResponsiveRecord>(missing.map((id) => prrKeys.record(issueKey, id)));
     for (const r of fetched.values()) records.set(r.recordId, r);
   }
-  const sortedRecords = [...records.values()].sort(compareRecordIds);
+  const sortedRecords = [...records.values()].sort(compareRecordsByIngestionOrder);
   const recordIds = sortedRecords.map((r) => r.recordId);
 
   const findingLists = await batchGetAll<VersionedList<PiiFinding>>(recordIds.map((id) => prrKeys.findings(issueKey, id)));

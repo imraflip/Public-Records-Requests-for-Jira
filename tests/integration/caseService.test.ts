@@ -23,6 +23,7 @@ import {
   listIssueTransitions,
   pauseHold,
   resolvePiiFinding,
+  resolveUserDisplayNames,
   resumeHold,
   signNoResponsiveRecords,
   simulateClosureGate,
@@ -73,10 +74,17 @@ function caseWrites(): number {
   return forge.kvsCalls.writes.filter((k) => k === `prr:case:${KEY}`).length;
 }
 
-async function injectPending(recordId: string, quote: string, paragraphId: string, start: number, rationale = 'Confidential commercial pricing information.'): Promise<RedactionItem> {
+async function injectPending(
+  recordId: string,
+  quote: string,
+  paragraphId: string,
+  start: number,
+  rationale = 'Confidential commercial pricing information.',
+  id = 'red-pending0000000001'
+): Promise<RedactionItem> {
   const list = await getRedactions(KEY, recordId);
   const item: RedactionItem = {
-    id: 'red-pending0000000001',
+    id,
     issueKey: KEY,
     recordId,
     paragraphId,
@@ -249,11 +257,32 @@ describe('permission tiers', () => {
     await newCase({}, 'OPS-3', actor({ projectKey: 'OPS' }));
     const boot = data(await run(getWorkspaceBootstrap as Fn, {}));
     expect(boot.cases.map((c: { issueKey: string }) => c.issueKey)).toEqual(['PRR-2', 'PRR-10']);
-    expect(boot).toMatchObject({ projectKey: 'PRR', currentUser: { accountId: 'acct-officer-1', timeZone: 'UTC' }, confluence: { available: true }, demo: { seeded: false, entries: [] } });
+    expect(boot).toMatchObject({
+      projectKey: 'PRR',
+      currentUser: { accountId: 'acct-officer-1', displayName: 'Officer One', timeZone: 'UTC' },
+      permissions: { canEdit: true, canCreate: true },
+      confluence: { available: true },
+      demo: { seeded: false, entries: [] }
+    });
+    forge.site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: false, CREATE_ISSUES: false };
+    const viewerBoot = data(await run(getWorkspaceBootstrap as Fn, {}));
+    expect(viewerBoot.permissions).toEqual({ canEdit: false, canCreate: false });
+    forge.site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true };
     const none = data(await run(getWorkspaceBootstrap as Fn, {}, actor({ projectKey: null })));
     expect(none.cases).toEqual([]);
+    expect(none.permissions).toEqual({ canEdit: false, canCreate: false });
     forge.site.permissions.BROWSE_PROJECTS = false;
     expect(await run(getWorkspaceBootstrap as Fn, {})).toMatchObject({ ok: false, errorCode: 'INSUFFICIENT_PERMISSION' });
+  });
+
+  it('resolveUserDisplayNames returns only displayName via .asUser() and validates accountIds', async () => {
+    forge.site.users.set('acct-rafli', { displayName: 'Rafli Permana' });
+    const res = data(await run(resolveUserDisplayNames as Fn, { accountIds: ['acct-rafli', 'acct-missing', 'acct-officer-1'] }));
+    expect(res).toEqual({ users: { 'acct-rafli': 'Rafli Permana', 'acct-officer-1': 'Officer One' } });
+    expect(JSON.stringify(res)).not.toContain('avatar');
+    expect(JSON.stringify(res)).not.toContain('example.invalid');
+    expect(await run(resolveUserDisplayNames as Fn, { accountIds: 'not-array' })).toMatchObject({ ok: false, errorCode: 'INVALID_PAYLOAD' });
+    expect(await run(resolveUserDisplayNames as Fn, { accountIds: ['bad/id'] })).toMatchObject({ ok: false, errorCode: 'INVALID_PAYLOAD' });
   });
 
   it('getCaseBundle returns the view without receipt internals', async () => {
@@ -417,6 +446,267 @@ describe('manual redactions and decisions', () => {
       ok: false,
       errorCode: 'REDACTION_NOT_FOUND'
     });
+  });
+
+  it('auto-resolves identical-span PII findings (COVERED_BY_REDACTION) and supersedes pending proposals (SUPERSEDED) on uphold', async () => {
+    // 1) Upholding a pending Rovo proposal on the exact SSN span resolves the matching PII hit and passes Gate 2.
+    const c1 = await caseWithRecord();
+    const ssnFinding = c1.view.findings[0];
+    expect(ssnFinding.status).toBe('DETECTED');
+    const pendingSsn = await injectPending(c1.recordId, SSN, 'P-01', ssnFinding.startOffset, GOOD_RATIONALE);
+    const afterUphold = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c1.rev,
+        recordId: c1.recordId,
+        redactionId: pendingSsn.id,
+        decision: 'UPHELD'
+      })
+    );
+    expect(afterUphold.findings[0]).toMatchObject({
+      id: ssnFinding.id,
+      status: 'COVERED_BY_REDACTION',
+      coveredByRedactionId: pendingSsn.id,
+      resolvedBy: 'acct-officer-1'
+    });
+    expect(afterUphold.findings[0].resolutionNote).toContain(pendingSsn.id);
+    expect(afterUphold.findings[0].resolutionNote).not.toContain(SSN);
+    expect(afterUphold.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(true);
+    expect(afterUphold.gates.gates.find((g: { id: string }) => g.id === 'PROPOSALS_DECIDED').passed).toBe(true);
+
+    // 2) Converting a PII finding supersedes an identical-span pending Rovo proposal and passes Gate 3.
+    forge.reset();
+    const c2 = await caseWithRecord();
+    const f2 = c2.view.findings[0];
+    const pending2 = await injectPending(c2.recordId, SSN, 'P-01', f2.startOffset, GOOD_RATIONALE);
+    const afterConvert = data(
+      await run(resolvePiiFinding as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c2.rev,
+        recordId: c2.recordId,
+        findingId: f2.id,
+        action: 'CONVERT',
+        rationale: GOOD_RATIONALE
+      })
+    );
+    const superseded = afterConvert.redactions.find((r: RedactionItem) => r.id === pending2.id);
+    expect(superseded).toMatchObject({ humanDecision: 'SUPERSEDED', decidedBy: 'acct-officer-1' });
+    expect(superseded.decisionNote).not.toContain(SSN);
+    expect(afterConvert.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(true);
+    expect(afterConvert.gates.gates.find((g: { id: string }) => g.id === 'PROPOSALS_DECIDED').passed).toBe(true);
+    // Superseded items cannot be decided again.
+    expect(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: afterConvert.revision,
+        recordId: c2.recordId,
+        redactionId: pending2.id,
+        decision: 'UPHELD'
+      })
+    ).toMatchObject({ ok: false, errorCode: 'INVALID_STATUS_TRANSITION' });
+
+    // 3) Manual redaction on an identical span resolves both the PII hit and any pending proposal.
+    forge.reset();
+    const c3 = await caseWithRecord();
+    const f3 = c3.view.findings[0];
+    const pending3 = await injectPending(c3.recordId, SSN, 'P-01', f3.startOffset, GOOD_RATIONALE);
+    const afterManual = data(
+      await run(createManualRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c3.rev,
+        recordId: c3.recordId,
+        paragraphId: 'P-01',
+        exactQuote: SSN,
+        startOffset: f3.startOffset,
+        exemptionCode: 'b(6)',
+        rationale: GOOD_RATIONALE
+      })
+    );
+    expect(afterManual.findings[0].status).toBe('COVERED_BY_REDACTION');
+    expect(afterManual.redactions.find((r: RedactionItem) => r.id === pending3.id).humanDecision).toBe('SUPERSEDED');
+    expect(afterManual.gates.preReleasePassed).toBe(true);
+  });
+
+  it('reopens covered/converted PII findings and superseded proposals when an upheld redaction is undone', async () => {
+    // 1) Uphold Rovo proposal -> Undo / Reject -> finding returns to DETECTED and Gate 2 fails.
+    const c1 = await caseWithRecord();
+    const f1 = c1.view.findings[0];
+    const rovo1 = await injectPending(c1.recordId, SSN, 'P-01', f1.startOffset, GOOD_RATIONALE);
+    const upheld1 = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c1.rev,
+        recordId: c1.recordId,
+        redactionId: rovo1.id,
+        decision: 'UPHELD'
+      })
+    );
+    expect(upheld1.findings[0]).toMatchObject({ status: 'COVERED_BY_REDACTION', coveredByRedactionId: rovo1.id });
+    expect(upheld1.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(true);
+
+    const undone1 = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: upheld1.revision,
+        recordId: c1.recordId,
+        redactionId: rovo1.id,
+        decision: 'REJECTED'
+      })
+    );
+    expect(undone1.findings[0]).toMatchObject({ id: f1.id, status: 'DETECTED' });
+    expect(undone1.findings[0].coveredByRedactionId).toBeUndefined();
+    expect(undone1.findings[0].resolvedBy).toBeUndefined();
+    expect(undone1.findings[0].resolvedAt).toBeUndefined();
+    expect(undone1.findings[0].resolutionNote).toBeUndefined();
+    expect(undone1.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED')).toMatchObject({
+      passed: false,
+      blockingCount: 1
+    });
+    expect(undone1.gates.preReleasePassed).toBe(false);
+
+    // 2) Convert PII finding -> Undo / Reject -> finding returns to DETECTED and Gate 2 fails; re-uphold restores coverage.
+    forge.reset();
+    const c2 = await caseWithRecord();
+    const f2 = c2.view.findings[0];
+    const converted = data(
+      await run(resolvePiiFinding as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c2.rev,
+        recordId: c2.recordId,
+        findingId: f2.id,
+        action: 'CONVERT',
+        rationale: GOOD_RATIONALE
+      })
+    );
+    const convertedRed = converted.redactions[0];
+    expect(converted.findings[0].status).toBe('CONVERTED_TO_REDACTION');
+    const undoneConvert = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: converted.revision,
+        recordId: c2.recordId,
+        redactionId: convertedRed.id,
+        decision: 'REJECTED'
+      })
+    );
+    expect(undoneConvert.findings[0]).toMatchObject({ id: f2.id, status: 'DETECTED' });
+    expect(undoneConvert.findings[0].resolvedBy).toBeUndefined();
+    expect(undoneConvert.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(false);
+    const reupheld = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: undoneConvert.revision,
+        recordId: c2.recordId,
+        redactionId: convertedRed.id,
+        decision: 'UPHELD'
+      })
+    );
+    expect(reupheld.findings[0].status).toBe('CONVERTED_TO_REDACTION');
+    expect(reupheld.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(true);
+
+    // 3) Manual redaction supersedes a pending proposal -> Undo / Reject -> finding back to DETECTED and proposal back to PENDING.
+    forge.reset();
+    const c3 = await caseWithRecord();
+    const f3 = c3.view.findings[0];
+    const pending3 = await injectPending(c3.recordId, SSN, 'P-01', f3.startOffset, GOOD_RATIONALE);
+    const afterManual = data(
+      await run(createManualRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c3.rev,
+        recordId: c3.recordId,
+        paragraphId: 'P-01',
+        exactQuote: SSN,
+        startOffset: f3.startOffset,
+        exemptionCode: 'b(6)',
+        rationale: GOOD_RATIONALE
+      })
+    );
+    const manualRed = afterManual.redactions.find((r: RedactionItem) => r.source === 'OFFICER_MANUAL');
+    expect(afterManual.redactions.find((r: RedactionItem) => r.id === pending3.id)).toMatchObject({
+      humanDecision: 'SUPERSEDED',
+      supersededByRedactionId: manualRed.id
+    });
+    const undoneManual = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: afterManual.revision,
+        recordId: c3.recordId,
+        redactionId: manualRed.id,
+        decision: 'REJECTED'
+      })
+    );
+    expect(undoneManual.findings[0].status).toBe('DETECTED');
+    const reopenedProposal = undoneManual.redactions.find((r: RedactionItem) => r.id === pending3.id);
+    expect(reopenedProposal.humanDecision).toBe('PENDING');
+    expect(reopenedProposal.decidedBy).toBeUndefined();
+    expect(reopenedProposal.decidedAt).toBeUndefined();
+    expect(reopenedProposal.decisionNote).toBeUndefined();
+    expect(reopenedProposal.supersededByRedactionId).toBeUndefined();
+    expect(undoneManual.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(false);
+    expect(undoneManual.gates.gates.find((g: { id: string }) => g.id === 'PROPOSALS_DECIDED').passed).toBe(false);
+
+    // 4) Two upheld redactions on the same span -> undo one -> finding & superseded proposal stay covered and re-point.
+    forge.reset();
+    const c4 = await caseWithRecord();
+    const f4 = c4.view.findings[0];
+    const rovoA = await injectPending(c4.recordId, SSN, 'P-01', f4.startOffset, GOOD_RATIONALE);
+    const upheldA = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: c4.rev,
+        recordId: c4.recordId,
+        redactionId: rovoA.id,
+        decision: 'UPHELD'
+      })
+    );
+    // Inject a second proposal (e.g., an alternate exemption on the same span) and uphold it alongside rovoA, plus a third superseded proposal.
+    const rovoB = await injectPending(
+      c4.recordId,
+      SSN,
+      'P-01',
+      f4.startOffset,
+      'State privacy statute applies here.',
+      'red-pending0000000002'
+    );
+    const upheldB = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: upheldA.revision,
+        recordId: c4.recordId,
+        redactionId: rovoB.id,
+        decision: 'UPHELD',
+        exemptionCode: 'STATE-PII'
+      })
+    );
+    expect(upheldB.findings[0]).toMatchObject({ status: 'COVERED_BY_REDACTION', coveredByRedactionId: rovoA.id });
+    const undoneA = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: upheldB.revision,
+        recordId: c4.recordId,
+        redactionId: rovoA.id,
+        decision: 'REJECTED'
+      })
+    );
+    expect(undoneA.findings[0]).toMatchObject({
+      status: 'COVERED_BY_REDACTION',
+      coveredByRedactionId: rovoB.id
+    });
+    expect(undoneA.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(true);
+    expect(undoneA.gates.preReleasePassed).toBe(true);
+
+    // Now undoing the second remaining upheld redaction reopens the finding.
+    const undoneB = data(
+      await run(decideRedaction as Fn, {
+        issueKey: KEY,
+        expectedCaseRevision: undoneA.revision,
+        recordId: c4.recordId,
+        redactionId: rovoB.id,
+        decision: 'REJECTED'
+      })
+    );
+    expect(undoneB.findings[0].status).toBe('DETECTED');
+    expect(undoneB.gates.gates.find((g: { id: string }) => g.id === 'PII_RADAR_RESOLVED').passed).toBe(false);
   });
 });
 

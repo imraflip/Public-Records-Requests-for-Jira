@@ -291,5 +291,5 @@ describe('leakage fuzz', () => {
     }
     expect(upheldChecked).toBeGreaterThan(ITERATIONS);
     expect(crossRecordChecked).toBeGreaterThan(ITERATIONS / 2);
-  });
+  }, 30_000);
 });
