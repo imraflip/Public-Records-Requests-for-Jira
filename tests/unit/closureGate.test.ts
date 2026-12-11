@@ -260,4 +260,54 @@ describe('evaluateClosureGates', () => {
       'No responsive records ingested and no signed no-responsive-records determination; 1 PII Radar finding unresolved; 2 redaction proposals pending officer decision; No sealed release receipt'
     );
   });
+
+  describe('stale coverage of PII findings', () => {
+    it('passes a covered or converted finding while a matching UPHELD redaction spans it', () => {
+      for (const status of ['COVERED_BY_REDACTION', 'CONVERTED_TO_REDACTION'] as const) {
+        const b: CaseBundle = { ...cleanUnsealed(), findings: [finding('pii-x', status)], redactions: [redaction('red-1', 'UPHELD')] };
+        expect(gate(evaluateClosureGates(b, HASH_KEY), 'PII_RADAR_RESOLVED')).toMatchObject({ passed: true, blockingCount: 0 });
+      }
+    });
+
+    it('accepts a wider UPHELD redaction that contains the finding', () => {
+      const wide = { ...redaction('red-wide', 'UPHELD'), startOffset: 9, endOffset: 30 };
+      const b: CaseBundle = { ...cleanUnsealed(), findings: [finding('pii-x', 'COVERED_BY_REDACTION')], redactions: [wide] };
+      expect(gate(evaluateClosureGates(b, HASH_KEY), 'PII_RADAR_RESOLVED').passed).toBe(true);
+    });
+
+    it('blocks a covered finding whose redaction was REJECTED, absent, partial, or in another paragraph', () => {
+      const variants: RedactionItem[][] = [
+        [redaction('red-1', 'REJECTED')],
+        [],
+        [{ ...redaction('red-1', 'UPHELD'), startOffset: 14 }],
+        [{ ...redaction('red-1', 'UPHELD'), paragraphId: 'P-02' }],
+        [{ ...redaction('red-1', 'UPHELD'), recordId: 'rec-bbbbbbbbbbbbbbbb' }]
+      ];
+      for (const redactions of variants) {
+        const b: CaseBundle = { ...cleanUnsealed(), findings: [finding('pii-x', 'COVERED_BY_REDACTION')], redactions };
+        const e = evaluateClosureGates(b, HASH_KEY);
+        expect(gate(e, 'PII_RADAR_RESOLVED')).toMatchObject({
+          passed: false,
+          blockingCount: 1,
+          reason: '1 PII Radar finding unresolved (1 claims a redaction that no longer covers it)'
+        });
+        expect(e.preReleasePassed).toBe(false);
+      }
+    });
+
+    it('counts open and stale findings together and keeps DISMISSED resolved', () => {
+      const b: CaseBundle = {
+        ...cleanUnsealed(),
+        findings: [finding('pii-a', 'DETECTED'), finding('pii-b', 'CONVERTED_TO_REDACTION'), finding('pii-c', 'COVERED_BY_REDACTION'), finding('pii-d', 'DISMISSED')],
+        redactions: [redaction('red-1', 'REJECTED')]
+      };
+      expect(gate(evaluateClosureGates(b, HASH_KEY), 'PII_RADAR_RESOLVED')).toMatchObject({
+        passed: false,
+        blockingCount: 3,
+        reason: '3 PII Radar findings unresolved (2 claim redactions that no longer cover them)'
+      });
+      const dismissedOnly: CaseBundle = { ...cleanUnsealed(), findings: [finding('pii-d', 'DISMISSED')], redactions: [] };
+      expect(gate(evaluateClosureGates(dismissedOnly, HASH_KEY), 'PII_RADAR_RESOLVED').passed).toBe(true);
+    });
+  });
 });

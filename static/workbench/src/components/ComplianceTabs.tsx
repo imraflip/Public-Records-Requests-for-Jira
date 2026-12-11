@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import type {
   CaseBundleView,
+  ClosureGateEvaluation,
+  ExecuteTransitionResult,
   ExemptionCode,
   HumanDecision
 } from '../types/contracts';
@@ -10,9 +12,11 @@ import {
   getExemptionTitle
 } from '../types/contracts';
 import { checkClientQuoteLeak, collectSensitiveQuotes } from '../utils/redactionProjection';
+import { type AnnounceTone, ClosureGatePanel } from './ClosureGatePanel';
 import { PrrIcon } from './Icons';
+import { ReleaseDeliverablesPanel } from './ReleaseDeliverablesPanel';
 
-export type ComplianceTabId = 'vaughn' | 'conflicts' | 'clock' | 'gates';
+export type ComplianceTabId = 'vaughn' | 'conflicts' | 'clock' | 'gates' | 'release';
 
 export interface ComplianceTabsProps {
   bundle: CaseBundleView;
@@ -26,7 +30,11 @@ export interface ComplianceTabsProps {
   onResumeHold: () => Promise<boolean>;
   onGrantExtension: (addedBusinessDays: number, statutoryBasis: string) => Promise<boolean>;
   onSignNoResponsiveRecords: (rationale: string) => Promise<boolean>;
-  onSimulateGates: () => Promise<void>;
+  canEdit: boolean;
+  onAnnounce: (text: string, tone: AnnounceTone) => void;
+  onGatesUpdated: (gates: ClosureGateEvaluation) => void;
+  onTransitionExecuted: (result: ExecuteTransitionResult) => Promise<void>;
+  onRetryDelivery: () => void;
 }
 
 function formatOfficerName(
@@ -49,7 +57,11 @@ export function ComplianceTabs({
   onResumeHold,
   onGrantExtension,
   onSignNoResponsiveRecords,
-  onSimulateGates
+  canEdit,
+  onAnnounce,
+  onGatesUpdated,
+  onTransitionExecuted,
+  onRetryDelivery
 }: ComplianceTabsProps): React.ReactElement {
   const [activeTab, setActiveTab] = useState<ComplianceTabId>('vaughn');
   const [decisionFilter, setDecisionFilter] = useState<'ALL' | HumanDecision>('ALL');
@@ -176,7 +188,19 @@ export function ComplianceTabs({
           onClick={() => setActiveTab('gates')}
         >
           <PrrIcon name={bundle.gates.passed ? 'lock-unlocked' : 'lock-locked'} label="" />
-          Closure Gate Summary ({bundle.gates.gates.filter((g) => g.passed).length}/6)
+          Closure Gate Simulator ({bundle.gates.gates.filter((g) => g.passed).length}/6)
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'release'}
+          className="prr-tab-btn"
+          data-testid="tab-release"
+          onClick={() => setActiveTab('release')}
+        >
+          <PrrIcon name="status-verified" label="" />
+          Release &amp; Tamper-Evident Receipt
         </button>
       </div>
 
@@ -648,52 +672,16 @@ export function ComplianceTabs({
 
       {/* Tab 3: Closure Gate Summary */}
       {activeTab === 'gates' ? (
-        <div className="prr-tab-panel" role="tabpanel" aria-label="Closure Gate Summary">
-          <div className="prr-header-row">
-            <div>
-              <strong>
-                {bundle.gates.passed
-                  ? 'All 6 Statutory Closure Gates Passed'
-                  : bundle.gates.preReleasePassed
-                    ? 'Pre-Release Gates (1–5) Passed · Awaiting Final Seal'
-                    : 'Closure Gate Blocked'}
-              </strong>
-              {bundle.gates.blockingSummary ? (
-                <div className="prr-case-subtitle">{bundle.gates.blockingSummary}</div>
-              ) : null}
-            </div>
-
-            <button
-              type="button"
-              className="prr-btn prr-btn-sm"
-              disabled={busy}
-              onClick={() => void onSimulateGates()}
-            >
-              <PrrIcon name="refresh" label="" />
-              Re-check Closure Gates
-            </button>
-          </div>
-
-          <div className="prr-gate-list">
-            {bundle.gates.gates.map((gate, idx) => (
-              <div
-                key={gate.id}
-                className="prr-gate-card"
-                data-passed={gate.passed ? 'true' : 'false'}
-              >
-                <PrrIcon
-                  name={gate.passed ? 'success' : 'error'}
-                  label={gate.passed ? 'Compliance check passed' : 'Gate blocked'}
-                />
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                  <strong className="prr-mono" style={{ fontSize: 12 }}>
-                    Gate {idx + 1}: {gate.id}
-                  </strong>
-                  <span style={{ fontSize: 12 }}>{gate.reason}</span>
-                </div>
-              </div>
-            ))}
-          </div>
+        <div className="prr-tab-panel" role="tabpanel" aria-label="Closure Gate Simulator">
+          <ClosureGatePanel
+            issueKey={bundle.case.issueKey}
+            gates={bundle.gates}
+            canTransition={canEdit}
+            busy={busy}
+            onGatesUpdated={onGatesUpdated}
+            onAnnounce={onAnnounce}
+            onTransitionExecuted={onTransitionExecuted}
+          />
 
           {/* Sign No Responsive Records Determination (when 0 records ingested) */}
           {bundle.records.length === 0 ? (
@@ -757,27 +745,20 @@ export function ComplianceTabs({
             </div>
           ) : null}
 
-          {/* Read-only Sealed Receipt Summary Card when receipt exists */}
-          {bundle.receipt ? (
-            <div className="prr-banner prr-banner-success" role="region" aria-label="Sealed Release Receipt">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <PrrIcon name="status-verified" label="Receipt verified" />
-                  <strong>Tamper-Evident SHA-256 Release Receipt (Read-Only)</strong>
-                </div>
-                <div className="prr-mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                  SHA-256: {bundle.receipt.sha256}
-                </div>
-                <div className="prr-case-subtitle">
-                  Sealed At: {bundle.receipt.sealedAt}
-                  {bundle.receipt.deliveryChannel
-                    ? ` · Delivery Channel: ${bundle.receipt.deliveryChannel}`
-                    : ''}
-                  {bundle.receipt.deliveryRef ? ` (${bundle.receipt.deliveryRef})` : ''}
-                </div>
-              </div>
-            </div>
-          ) : null}
+        </div>
+      ) : null}
+
+      {/* Tab 5: Release & Tamper-Evident Receipt */}
+      {activeTab === 'release' ? (
+        <div className="prr-tab-panel" role="tabpanel" aria-label="Release and Tamper-Evident Receipt">
+          <ReleaseDeliverablesPanel
+            bundle={bundle}
+            canEdit={canEdit}
+            busy={busy}
+            onAnnounce={onAnnounce}
+            onRetryDelivery={onRetryDelivery}
+            onVerified={(result) => onGatesUpdated(result.gates)}
+          />
         </div>
       ) : null}
     </section>

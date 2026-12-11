@@ -333,6 +333,29 @@ export async function addPlainComment(issueKey: string, text: string): Promise<v
   if (!res.ok) throw failed(res.status, 'add the comment');
 }
 
+/** Posts a prebuilt ADF document as a comment and returns the new comment id. */
+export async function addAdfComment(issueKey: string, adf: unknown): Promise<{ id: string }> {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ body: adf })
+  });
+  if (isDenied(res.status)) throw notAccessible(res.status);
+  if (!res.ok) throw failed(res.status, 'add the comment');
+  const body = asRecord(await readJson(res));
+  const id = typeof body?.id === 'number' ? String(body.id) : asString(body?.id);
+  if (id === null || id.length === 0) throw failed(res.status, 'add the comment');
+  return { id };
+}
+
+/** The issue's status category key (`new`, `indeterminate`, `done`), or null when unreadable. */
+export async function getIssueStatusCategory(issueKey: string): Promise<string | null> {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}?fields=status`, { headers: ACCEPT_HEADERS });
+  if (!res.ok) return null;
+  const fields = asRecord(asRecord(await readJson(res))?.fields);
+  return asString(asRecord(asRecord(fields?.status)?.statusCategory)?.key);
+}
+
 // ---------------------------------------------------------------------------
 // Transitions
 // ---------------------------------------------------------------------------

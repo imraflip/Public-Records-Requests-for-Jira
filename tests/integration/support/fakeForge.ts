@@ -227,6 +227,8 @@ export interface FakeIssue {
   summary: string;
   description: unknown | null;
   comments: Array<{ id: string; author: Record<string, unknown>; created: string; body: unknown }>;
+  /** Status category key: new, indeterminate or done. */
+  statusCategory?: string;
 }
 
 export const site = {
@@ -242,11 +244,22 @@ export const site = {
   displayName: 'Officer One' as string | null,
   users: new Map<string, { displayName: string }>(),
   deleteStatus: 204,
-  transitions: [{ id: '21', name: 'Start review', to: { name: 'In Review' } }],
+  transitions: [{ id: '21', name: 'Start review', to: { name: 'In Review' } }] as Array<{
+    id: string;
+    name: string;
+    to: { name: string; statusCategory?: { key: string } };
+  }>,
   transitionReply: { status: 204 } as FakeReply,
   confluenceStatus: 200,
   spaces: [] as Array<{ id: string; key: string; name: string }>,
-  pages: new Map<string, { id: string; title: string; spaceId: string; storage: string; webui: string | null }>()
+  pages: new Map<string, { id: string; title: string; spaceId: string; storage: string; webui: string | null }>(),
+  nextPageId: 9001,
+  /** Status for POST /wiki/api/v2/pages (201/200 create the page). */
+  pageCreateStatus: 200,
+  /** `_links` returned by POST /wiki/api/v2/pages; `webui: null` means the real page path. */
+  pageCreateLinks: { base: 'https://example.invalid/wiki', webui: null } as { base: string; webui: string | null },
+  /** Status for POST comment (201 creates the comment). */
+  commentStatus: 201
 };
 
 function issueTypesFor(kind: 'createmeta' | 'project') {
@@ -296,7 +309,8 @@ function installDefaultSite(): void {
           description: issue.description,
           project: { key: issue.projectKey, avatarUrls: { '48x48': 'https://example.invalid/avatar.png' } },
           reporter: { displayName: 'Reporter', emailAddress: 'reporter@example.invalid', avatarUrls: { '48x48': 'https://example.invalid/a.png' } },
-          created: 'created-at'
+          created: 'created-at',
+          status: { name: 'Status', statusCategory: { key: issue.statusCategory ?? 'new' } }
         }
       }
     };
@@ -319,6 +333,7 @@ function installDefaultSite(): void {
   on('jira', 'POST', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/comment$/, (req, m) => {
     const issue = site.issues.get(m[1]!);
     if (issue === undefined) return { status: 404, body: {} };
+    if (site.commentStatus !== 201) return { status: site.commentStatus, body: { errorMessages: ['comment refused'] } };
     issue.comments.push({
       id: String(issue.comments.length + 1),
       author: { displayName: 'Officer' },
@@ -330,7 +345,16 @@ function installDefaultSite(): void {
   on('jira', 'GET', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/transitions$/, (_req, m) =>
     site.issues.has(m[1]!) ? { status: 200, body: { transitions: site.transitions } } : { status: 404, body: {} }
   );
-  on('jira', 'POST', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/transitions$/, () => site.transitionReply);
+  on('jira', 'POST', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)\/transitions$/, (req, m) => {
+    const reply = site.transitionReply;
+    const issue = site.issues.get(m[1]!);
+    if (reply.status >= 200 && reply.status < 300 && issue !== undefined) {
+      const id = (req.body as { transition?: { id?: string } } | undefined)?.transition?.id;
+      const target = site.transitions.find((t) => t.id === id);
+      if (target?.to.statusCategory !== undefined) issue.statusCategory = target.to.statusCategory.key;
+    }
+    return reply;
+  });
   on('jira', 'GET', /^\/rest\/api\/3\/mypermissions$/, (req) => permsFor(req));
   on('jira', 'GET', /^\/rest\/api\/3\/myself$/, () => ({
     status: 200,
@@ -381,6 +405,18 @@ function installDefaultSite(): void {
       status: 200,
       body: { results: [...site.pages.values()].map((p) => ({ id: p.id, title: p.title, spaceId: p.spaceId })), _links: {} }
     };
+  });
+  on('confluence', 'POST', /^\/wiki\/api\/v2\/pages$/, (req) => {
+    if (site.confluenceStatus !== 200) return { status: site.confluenceStatus, body: {} };
+    if (site.pageCreateStatus !== 200) return { status: site.pageCreateStatus, body: { errors: [{ title: 'refused' }] } };
+    const b = req.body as { spaceId: string; title: string; body: { representation: string; value: string } };
+    if (!site.spaces.some((sp) => sp.id === b.spaceId)) return { status: 404, body: {} };
+    const id = String(site.nextPageId);
+    site.nextPageId += 1;
+    const webui = `/spaces/${b.spaceId}/pages/${id}`;
+    site.pages.set(id, { id, title: b.title, spaceId: b.spaceId, storage: b.body.value, webui });
+    const links = { base: site.pageCreateLinks.base, webui: site.pageCreateLinks.webui ?? webui };
+    return { status: 200, body: { id, title: b.title, spaceId: b.spaceId, _links: links } };
   });
   on('confluence', 'GET', /^\/wiki\/api\/v2\/pages\/(\d+)$/, (_req, m) => {
     if (site.confluenceStatus !== 200) return { status: site.confluenceStatus, body: {} };
@@ -435,6 +471,10 @@ export const forge = {
     site.confluenceStatus = 200;
     site.spaces = [];
     site.pages.clear();
+    site.nextPageId = 9001;
+    site.pageCreateStatus = 200;
+    site.pageCreateLinks = { base: 'https://example.invalid/wiki', webui: null };
+    site.commentStatus = 201;
     installDefaultSite();
   },
   /** Adds an issue to the fake site without going through the API. */

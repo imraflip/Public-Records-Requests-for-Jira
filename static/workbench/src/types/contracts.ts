@@ -290,11 +290,25 @@ export interface ClosureGateEvaluation {
   blockingSummary: string;
 }
 
+export type DeliveryChannel = 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
+export type DeliveryFallbackReason = 'CONFLUENCE_UNAVAILABLE' | 'CONFLUENCE_PUBLISH_FAILED' | 'OFFICER_SELECTED_JIRA';
+
+export interface ReleaseDelivery {
+  channel: DeliveryChannel;
+  ref: string;
+  url: string | null;
+  deliveredAt: string;
+  deliveredBy: string;
+  fallbackReason: DeliveryFallbackReason | null;
+}
+
 export interface ReceiptView {
   sha256: string;
   sealedAt: string;
-  deliveryChannel?: 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
+  deliveryChannel?: DeliveryChannel;
   deliveryRef?: string;
+  /** Present once the release package has been delivered. */
+  delivery?: ReleaseDelivery;
 }
 
 export interface CaseBundleView {
@@ -324,6 +338,7 @@ export interface CaseSummaryView {
   gates: ClosureGateEvaluation;
   sealed: boolean;
   isDemo: boolean;
+  canEdit: boolean;
 }
 
 export type CaseSummaryResponse = CaseSummaryView | { tracked: false };
@@ -399,4 +414,55 @@ export interface CreateCasePayload {
   useFederalHolidays?: boolean;
   customHolidays?: string[];
   issueKey?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Closure gate, transitions & release deliverables
+// ---------------------------------------------------------------------------
+
+export interface IssueTransition {
+  id: string;
+  name: string;
+  toStatusName: string;
+}
+
+export interface ExecuteTransitionResult {
+  executed: true;
+  caseStatus: CaseStatus | null;
+}
+
+export type DeliveryRequest = { channel: 'CONFLUENCE_PAGE'; spaceId: string } | { channel: 'JIRA_COMMENT' };
+
+export interface FinalizeReleaseResult {
+  view: CaseBundleView;
+  sealed: 'NEWLY_SEALED' | 'ALREADY_SEALED';
+  precedentsIndexed: number;
+  delivery: ReleaseDelivery | null;
+  deliveryError: { errorCode: string; message: string } | null;
+}
+
+export interface ReceiptVerification {
+  valid: boolean;
+  storedPayloadIntact: boolean;
+  stateMatchesReceipt: boolean;
+  expectedSha256: string | null;
+  actualSha256: string | null;
+}
+
+export interface VerifyReceiptResult {
+  verification: ReceiptVerification;
+  gates: ClosureGateEvaluation;
+  checkedAt: string;
+}
+
+export interface ReleasePacket {
+  fileName: string;
+  html: string;
+  sha256: string;
+  byteLength: number;
+}
+
+export interface CaseClosureSync {
+  status: CaseStatus;
+  changed: boolean;
 }

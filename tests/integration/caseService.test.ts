@@ -861,7 +861,7 @@ describe('status transitions', () => {
   it('passes Jira transitions through for editors', async () => {
     await newCase();
     expect(data(await run(listIssueTransitions as Fn, { issueKey: KEY }))).toEqual({ transitions: [{ id: '21', name: 'Start review', toStatusName: 'In Review' }] });
-    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' }))).toEqual({ executed: true });
+    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' }))).toEqual({ executed: true, caseStatus: 'INTAKE' });
     forge.site.transitionReply = { status: 400, body: { errorMessages: ['Blocked by validator'] } };
     expect(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' })).toMatchObject({
       ok: false,

@@ -15,21 +15,29 @@ import type {
   ConfluenceListing,
   ConfluencePageRef,
   ConfluenceSpace,
+  CaseClosureSync,
   CreateCasePayload,
+  DeliveryRequest,
+  ExecuteTransitionResult,
   ExemptionCode,
+  FinalizeReleaseResult,
   GateCheckResult,
   HoldInterval,
   IngestResult,
   IngestSourcePayload,
+  IssueTransition,
   PiiFinding,
   PiiType,
   PrecedentConflict,
   PrrCase,
   RedactionItem,
+  ReleaseDelivery,
+  ReleasePacket,
   ResetResult,
   ResolverResult,
   ResponsiveRecord,
   SeedResult,
+  VerifyReceiptResult,
   WorkspaceBootstrap
 } from '../types/contracts';
 import {
@@ -42,6 +50,7 @@ import {
   checkClientQuoteLeak,
   collectSensitiveQuotes,
   computeUpheldSpans,
+  projectRedactedRecord,
   sanitizeText,
   utf8ByteLength
 } from '../utils/redactionProjection';
@@ -290,6 +299,26 @@ export async function openRovoOfficer(prompt: string): Promise<OpenRovoResult> {
   }
 }
 
+/**
+ * Opens a product URL (for example a published Confluence release page) through
+ * the host router, which asks the user before leaving Jira. Never uses window.open.
+ */
+export async function openProductUrl(url: string): Promise<{ opened: boolean; message?: string }> {
+  if (detectedMode === 'standalone' && isTopLevelWindow()) {
+    return { opened: false, message: 'Preview mode: the published page opens from Jira Cloud.' };
+  }
+  try {
+    const { router } = await loadForgeBridge();
+    await router.open(url);
+    return { opened: true };
+  } catch (err) {
+    return {
+      opened: false,
+      message: err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : 'The page could not be opened.'
+    };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Core invocation dispatch
 // ---------------------------------------------------------------------------
@@ -478,6 +507,37 @@ export const prrApi = {
     cursor?: string;
   } = {}): Promise<ResolverResult<ConfluenceListing<ConfluencePageRef>>> {
     return callResolver<ConfluenceListing<ConfluencePageRef>>('searchConfluencePages', params);
+  },
+
+  listIssueTransitions(issueKey: string): Promise<ResolverResult<{ transitions: IssueTransition[] }>> {
+    return callResolver<{ transitions: IssueTransition[] }>('listIssueTransitions', { issueKey });
+  },
+
+  executeIssueTransition(payload: {
+    issueKey: string;
+    transitionId: string;
+  }): Promise<ResolverResult<ExecuteTransitionResult>> {
+    return callResolver<ExecuteTransitionResult>('executeIssueTransition', payload);
+  },
+
+  finalizeRelease(payload: {
+    issueKey: string;
+    expectedCaseRevision?: number;
+    delivery: DeliveryRequest;
+  }): Promise<ResolverResult<FinalizeReleaseResult>> {
+    return callResolver<FinalizeReleaseResult>('finalizeRelease', payload as unknown as Record<string, unknown>);
+  },
+
+  verifyReceiptIntegrity(issueKey: string): Promise<ResolverResult<VerifyReceiptResult>> {
+    return callResolver<VerifyReceiptResult>('verifyReceiptIntegrity', { issueKey });
+  },
+
+  getReleasePacket(issueKey: string): Promise<ResolverResult<ReleasePacket>> {
+    return callResolver<ReleasePacket>('getReleasePacket', { issueKey });
+  },
+
+  syncCaseClosure(issueKey: string): Promise<ResolverResult<CaseClosureSync>> {
+    return callResolver<CaseClosureSync>('syncCaseClosure', { issueKey });
   },
 
   seedRealisticDemo(): Promise<ResolverResult<SeedResult>> {
@@ -1074,8 +1134,86 @@ function toSummaryView(data: StandaloneCaseData): CaseSummaryView {
     },
     gates: evaluateStandaloneGates(data),
     sealed: isSealedStatus(data.case.status),
-    isDemo: data.case.isDemo
+    isDemo: data.case.isDemo,
+    canEdit: readSearchParams().get('viewer') !== 'true'
   };
+}
+
+// ---------------------------------------------------------------------------
+// Standalone release helpers (preview only; the real digest comes from the backend)
+// ---------------------------------------------------------------------------
+
+function standalonePreviewDigest(input: string): string {
+  let out = '';
+  for (let seed = 0; seed < 8; seed += 1) {
+    let h = (0x811c9dc5 ^ seed) >>> 0;
+    for (let i = 0; i < input.length; i += 1) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    out += h.toString(16).padStart(8, '0');
+  }
+  return out;
+}
+
+function escapeStandaloneHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildStandalonePacket(data: StandaloneCaseData, sha256: string): string {
+  const records = data.records
+    .map((record) => {
+      const projected = projectRedactedRecord(record, data.redactions);
+      const paragraphs = projected.paragraphs
+        .map((p) => {
+          const body = p.segments
+            .map((seg) =>
+              seg.kind === 'TEXT'
+                ? escapeStandaloneHtml(seg.text)
+                : `<span class="prr-packet-black-bar" aria-label="Redacted under exemption ${escapeStandaloneHtml(
+                    seg.exemptionCodes.join(', ')
+                  )}">[REDACTED - ${escapeStandaloneHtml(seg.exemptionCodes.join(', '))}]</span>`
+            )
+            .join('');
+          return `<p><strong>${escapeStandaloneHtml(p.id)}</strong> ${body}</p>`;
+        })
+        .join('');
+      return `<h3>${escapeStandaloneHtml(record.title)}</h3>${paragraphs}`;
+    })
+    .join('');
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${escapeStandaloneHtml(
+    data.case.issueKey
+  )} Release Packet (preview)</title><style>@page { size: letter; margin: 0.75in; } body { font-family: Georgia, serif; max-width: 7.5in; margin: 0 auto; padding: 24px; } .prr-packet-black-bar { background-color: #000000 !important; color: #ffffff !important; padding: 1px 6px; font-family: ui-monospace, monospace; font-size: 9pt; print-color-adjust: exact !important; -webkit-print-color-adjust: exact !important; } @media print { .no-print { display: none !important; } }</style></head><body><div class="no-print"><button type="button" onclick="window.print()">Print / Save as PDF</button></div><h1>Public Records Determination (preview)</h1><p>Request ${escapeStandaloneHtml(
+    data.case.issueKey
+  )}: ${escapeStandaloneHtml(data.case.requestTitle)}</p><h2>Redacted Responsive Records</h2>${records}<h2>Appendix B — Tamper-Evident SHA-256 Release Certification</h2><p>${escapeStandaloneHtml(
+    sha256
+  )}</p></body></html>`;
+}
+
+const STANDALONE_TRANSITIONS: IssueTransition[] = [
+  { id: '11', name: 'Start Progress', toStatusName: 'In Progress' },
+  { id: '31', name: 'Done', toStatusName: 'Done' }
+];
+
+function standaloneDeliver(data: StandaloneCaseData, request: DeliveryRequest, nowIso: string): ReleaseDelivery {
+  const confluenceOk = request.channel === 'CONFLUENCE_PAGE' && STANDALONE_STATE.confluence.available;
+  const delivery: ReleaseDelivery = confluenceOk
+    ? { channel: 'CONFLUENCE_PAGE', ref: '3001', url: null, deliveredAt: nowIso, deliveredBy: 'officer-demo-1', fallbackReason: null }
+    : {
+        channel: 'JIRA_COMMENT_FALLBACK',
+        ref: '10042',
+        url: null,
+        deliveredAt: nowIso,
+        deliveredBy: 'officer-demo-1',
+        fallbackReason: request.channel === 'JIRA_COMMENT' ? 'OFFICER_SELECTED_JIRA' : 'CONFLUENCE_UNAVAILABLE'
+      };
+  if (data.receipt) data.receipt = { ...data.receipt, delivery };
+  return delivery;
 }
 
 function buildRecordFromParagraphs(
@@ -2257,6 +2395,122 @@ function handleStandaloneResolver<T>(
           (!titleContains || p.title.toLowerCase().includes(titleContains))
       ).map(({ id, title, spaceId: sid }) => ({ id, title, spaceId: sid }));
       return { ok: true, data: { available: true, items: filtered, nextCursor: null } as T };
+    }
+
+    case 'listIssueTransitions': {
+      return { ok: true, data: { transitions: STANDALONE_TRANSITIONS } as T };
+    }
+
+    case 'executeIssueTransition': {
+      const issueKey = String(payload.issueKey ?? '');
+      const transitionId = String(payload.transitionId ?? '');
+      const data = STANDALONE_STATE.cases.get(issueKey);
+      if (transitionId === '31' && data) {
+        const gates = evaluateStandaloneGates(data);
+        if (!gates.passed) {
+          return {
+            ok: false,
+            errorCode: 'JIRA_TRANSITION_REJECTED',
+            message: 'Jira rejected the transition.',
+            details: { messages: [`PRR Closure Gate Blocked: ${gates.blockingSummary}`] }
+          };
+        }
+        if (data.case.status === 'RELEASED') {
+          data.case = { ...data.case, status: 'CLOSED', revision: data.case.revision + 1 };
+        }
+      }
+      const result: ExecuteTransitionResult = { executed: true, caseStatus: data ? data.case.status : null };
+      return { ok: true, data: result as T };
+    }
+
+    case 'syncCaseClosure': {
+      const data = STANDALONE_STATE.cases.get(String(payload.issueKey ?? ''));
+      if (!data) {
+        return { ok: false, errorCode: 'CASE_NOT_FOUND', message: 'No public records case is tracked for this issue.' };
+      }
+      return { ok: true, data: { status: data.case.status, changed: false } as T };
+    }
+
+    case 'verifyReceiptIntegrity': {
+      const data = STANDALONE_STATE.cases.get(String(payload.issueKey ?? ''));
+      if (!data) {
+        return { ok: false, errorCode: 'CASE_NOT_FOUND', message: 'No public records case is tracked for this issue.' };
+      }
+      const sha = data.receipt?.sha256 ?? null;
+      const result: VerifyReceiptResult = {
+        verification: {
+          valid: sha !== null,
+          storedPayloadIntact: sha !== null,
+          stateMatchesReceipt: sha !== null,
+          expectedSha256: sha,
+          actualSha256: sha
+        },
+        gates: evaluateStandaloneGates(data),
+        checkedAt: nowIso
+      };
+      return { ok: true, data: result as T };
+    }
+
+    case 'getReleasePacket': {
+      const data = STANDALONE_STATE.cases.get(String(payload.issueKey ?? ''));
+      if (!data || !data.receipt || !isSealedStatus(data.case.status)) {
+        return { ok: false, errorCode: 'CASE_NOT_SEALED', message: 'The release packet is available once the case is sealed.' };
+      }
+      const html = buildStandalonePacket(data, data.receipt.sha256);
+      const packet: ReleasePacket = {
+        fileName: `PRR-${data.case.issueKey}-Release-Packet.html`,
+        html,
+        sha256: data.receipt.sha256,
+        byteLength: utf8ByteLength(html)
+      };
+      return { ok: true, data: packet as T };
+    }
+
+    case 'finalizeRelease': {
+      const issueKey = String(payload.issueKey ?? '');
+      const request = payload.delivery as DeliveryRequest | undefined;
+      if (!request || (request.channel !== 'JIRA_COMMENT' && request.channel !== 'CONFLUENCE_PAGE')) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Invalid delivery: expected an object.' };
+      }
+      const existing = STANDALONE_STATE.cases.get(issueKey);
+      if (existing && existing.receipt && isSealedStatus(existing.case.status)) {
+        const delivery = existing.receipt.delivery ?? standaloneDeliver(existing, request, nowIso);
+        const resumed: FinalizeReleaseResult = {
+          view: toBundleView(existing),
+          sealed: 'ALREADY_SEALED',
+          precedentsIndexed: existing.redactions.filter((r) => r.humanDecision === 'UPHELD').length,
+          delivery,
+          deliveryError: null
+        };
+        return { ok: true, data: resumed as T };
+      }
+      const check = checkRevisionAndWritable(issueKey, Number(payload.expectedCaseRevision), true);
+      if (!check.ok) return check.res as ResolverResult<T>;
+      const data = check.data;
+      if (data.case.status !== 'READY_FOR_RELEASE') {
+        return { ok: false, errorCode: 'CASE_NOT_READY_FOR_RELEASE', message: 'Mark the case ready for release before finalizing it.' };
+      }
+      if (!evaluateStandaloneGates(data).preReleasePassed) {
+        return { ok: false, errorCode: 'GATES_NOT_SATISFIED', message: 'The case does not yet pass every pre-release gate.' };
+      }
+      data.case = {
+        ...data.case,
+        status: 'RELEASED',
+        finalizedAt: nowIso,
+        finalizedOn: today,
+        officerAccountId: 'officer-demo-1',
+        revision: data.case.revision + 1
+      };
+      data.receipt = { sha256: standalonePreviewDigest(`${issueKey}|${nowIso}|${data.redactions.length}`), sealedAt: nowIso };
+      const delivery = standaloneDeliver(data, request, nowIso);
+      const result: FinalizeReleaseResult = {
+        view: toBundleView(data),
+        sealed: 'NEWLY_SEALED',
+        precedentsIndexed: data.redactions.filter((r) => r.humanDecision === 'UPHELD').length,
+        delivery,
+        deliveryError: null
+      };
+      return { ok: true, data: result as T };
     }
 
     case 'seedRealisticDemo': {

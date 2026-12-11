@@ -1,17 +1,36 @@
 /**
  * Pure six-gate closure evaluator shared by the workflow validator and the in-app simulator.
  */
-import type { CaseBundle, ClosureGateEvaluation, GateCheckResult } from './types';
+import type { CaseBundle, ClosureGateEvaluation, GateCheckResult, PiiFinding, RedactionItem } from './types';
 import { verifyReceipt } from './receiptEngine';
 
 function plural(n: number, singular: string, pluralForm: string): string {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
 
+/**
+ * A finding marked as covered or converted counts as resolved only while an
+ * UPHELD redaction in the same record and paragraph still spans it.
+ */
+function isCoveredByUpheld(f: PiiFinding, redactions: readonly RedactionItem[]): boolean {
+  return redactions.some(
+    (r) =>
+      r.humanDecision === 'UPHELD' &&
+      r.recordId === f.recordId &&
+      r.paragraphId === f.paragraphId &&
+      r.startOffset <= f.startOffset &&
+      r.endOffset >= f.endOffset
+  );
+}
+
 export function evaluateClosureGates(bundle: CaseBundle, hashKey: string): ClosureGateEvaluation {
   const recordCount = bundle.records.length;
   const determinationSigned = bundle.case.noResponsiveRecordsDetermination?.signed === true;
-  const detectedFindings = bundle.findings.filter((f) => f.status === 'DETECTED').length;
+  const openFindings = bundle.findings.filter((f) => f.status === 'DETECTED').length;
+  const staleCoverage = bundle.findings.filter(
+    (f) => (f.status === 'COVERED_BY_REDACTION' || f.status === 'CONVERTED_TO_REDACTION') && !isCoveredByUpheld(f, bundle.redactions)
+  ).length;
+  const detectedFindings = openFindings + staleCoverage;
   const pendingProposals = bundle.redactions.filter((r) => r.humanDecision === 'PENDING').length;
   const unacknowledgedConflicts = bundle.conflicts.filter((c) => c.status === 'ACTIVE' && c.acknowledged !== true).length;
   const openHolds = bundle.case.holds.filter((h) => h.resumedOn === null).length;
@@ -40,7 +59,11 @@ export function evaluateClosureGates(bundle: CaseBundle, hashKey: string): Closu
       reason:
         detectedFindings === 0
           ? 'All PII Radar findings resolved'
-          : `${plural(detectedFindings, 'PII Radar finding', 'PII Radar findings')} unresolved`,
+          : staleCoverage === 0
+            ? `${plural(detectedFindings, 'PII Radar finding', 'PII Radar findings')} unresolved`
+            : `${plural(detectedFindings, 'PII Radar finding', 'PII Radar findings')} unresolved (${staleCoverage} ${
+                staleCoverage === 1 ? 'claims a redaction that no longer covers it' : 'claim redactions that no longer cover them'
+              })`,
       blockingCount: detectedFindings
     },
     {

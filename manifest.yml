@@ -134,11 +134,21 @@ modules:
           type: string
           required: true
           description: Jira issue key of the Public Records Request.
+  jira:workflowValidator:
+    - key: prr-closure-gate-validator
+      name: Public Records Closure Gate
+      description: Blocks closing a tracked Public Records Request until all statutory compliance gates pass and a valid SHA-256 release receipt is sealed.
+      function: closure-gate-validator
+      projectTypes:
+        - company-managed
+        - team-managed
   function:
     - key: resolver
       handler: index.handler
     - key: rovo-action-router
       handler: rovo/router.handler
+    - key: closure-gate-validator
+      handler: workflow/closureGateValidator.run
 resources:
   - key: main
     path: static/workbench/dist
@@ -162,6 +172,7 @@ permissions:
     - write:jira-work
     - read:jira-user
     - read:page:confluence
+    - write:page:confluence
     - read:space:confluence
   content:
     styles:

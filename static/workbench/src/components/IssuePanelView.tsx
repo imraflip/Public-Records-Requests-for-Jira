@@ -1,8 +1,10 @@
 /**
  * Compact Single-Column Jira Issue Panel (`jira:issuePanel`).
  *
- * Security boundary: Calls ONLY `getCaseSummary` (BROWSE permission tier,
- * zero record text, zero quotes). Never calls `getCaseBundle`.
+ * Security boundary: reads only `getCaseSummary`, `simulateClosureGate` and
+ * `verifyReceiptIntegrity` (browse tier: no record text, no quotes). Never calls
+ * `getCaseBundle` and never offers the requester packet. The Jira Transition
+ * Helper appears only for editors.
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -12,8 +14,10 @@ import {
   prrApi,
   type HostContext
 } from '../api/bridgeClient';
-import type { CaseSummaryResponse } from '../types/contracts';
+import type { CaseSummaryResponse, ClosureGateEvaluation } from '../types/contracts';
+import { type AnnounceTone, ClosureGatePanel } from './ClosureGatePanel';
 import { PrrIcon } from './Icons';
+import { ReceiptVerifier } from './ReleaseDeliverablesPanel';
 import {
   clockPillClass,
   formatClockPillText,
@@ -102,17 +106,18 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
     await loadSummary();
   };
 
-  const handleRecheckGates = async (): Promise<void> => {
-    if (!issueKey || !summary || !summary.tracked) return;
-    setBusy(true);
-    setErrorMessage(null);
-    const res = await prrApi.simulateClosureGate(issueKey);
-    setBusy(false);
-    if (!res.ok) {
-      setErrorMessage(res.message);
-      return;
+  const announce = (text: string, tone: AnnounceTone): void => {
+    if (tone === 'danger') {
+      setStatusMessage(null);
+      setErrorMessage(text);
+    } else {
+      setErrorMessage(null);
+      setStatusMessage(text);
     }
-    setSummary((prev) => (prev && prev.tracked ? { ...prev, gates: res.data } : prev));
+  };
+
+  const handleGatesUpdated = (gates: ClosureGateEvaluation): void => {
+    setSummary((prev) => (prev && prev.tracked ? { ...prev, gates } : prev));
   };
 
   if (loading) {
@@ -127,6 +132,7 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
 
   return (
     <main className="prr-issue-panel">
+      <div aria-live="polite">
       {errorMessage ? (
         <div className="prr-banner prr-banner-danger" role="alert" style={{ marginBottom: 12 }}>
           <div className="prr-banner-content">
@@ -144,6 +150,7 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
           </div>
         </div>
       ) : null}
+      </div>
 
       {!summary || !summary.tracked ? (
         <section
@@ -268,56 +275,41 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
             </div>
           </div>
 
-          {/* Row 3: 6-Gate Closure Summary */}
+          {/* Row 3: Closure gate simulator, receipt verifier and (editors) transition helper */}
           <div
-            className={`prr-banner ${
-              summary.gates.passed
-                ? 'prr-banner-success'
-                : summary.gates.preReleasePassed
-                  ? 'prr-banner-info'
-                  : 'prr-banner-danger'
+            className={`prr-issue-gate-block ${
+              summary.gates.passed ? 'prr-issue-gate-pass' : summary.gates.preReleasePassed ? 'prr-issue-gate-await' : 'prr-issue-gate-blocked'
             }`}
-            style={{ flexDirection: 'column', alignItems: 'stretch' }}
           >
-            <div className="prr-header-row">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
-                <PrrIcon
-                  name={summary.gates.passed ? 'lock-unlocked' : 'lock-locked'}
-                  label={
-                    summary.gates.passed
-                      ? 'Closure gate passed'
-                      : summary.gates.preReleasePassed
-                        ? 'Awaiting final seal'
-                        : 'Closure gate locked'
-                  }
-                />
-                {summary.gates.passed
-                  ? 'Closure Gate: PASS (6/6)'
-                  : summary.gates.preReleasePassed
-                    ? 'Closure Gate: Pre-Release Passed (5/6) · Awaiting final seal'
-                    : `Closure Gate: BLOCKED (${summary.gates.gates.filter((g) => g.passed).length}/6 passed)`}
-              </span>
-              <button
-                type="button"
-                className="prr-btn prr-btn-sm"
-                disabled={busy}
-                onClick={() => void handleRecheckGates()}
-              >
-                <PrrIcon name="refresh" label="" />
-                Re-check
-              </button>
-            </div>
-
-            {!summary.gates.passed ? (
-              <ul className="prr-issue-gate-list">
-                {summary.gates.gates
-                  .filter((g) => !g.passed)
-                  .map((g) => (
-                    <li key={g.id}>
-                      <strong className="prr-mono">{g.id}:</strong> {g.reason}
-                    </li>
-                  ))}
-              </ul>
+            <span className="prr-issue-gate-badge">
+              <PrrIcon
+                name={summary.gates.passed ? 'lock-unlocked' : 'lock-locked'}
+                label={summary.gates.passed ? 'Closure gate passed' : 'Closure gate locked'}
+              />
+              {summary.gates.passed
+                ? 'Closure Gate: PASS (6/6)'
+                : summary.gates.preReleasePassed
+                  ? 'Closure Gate: awaiting final seal (5/6)'
+                  : `Closure Gate: BLOCKED (${summary.gates.gates.filter((g) => g.passed).length}/6)`}
+            </span>
+            <ClosureGatePanel
+              issueKey={summary.issueKey}
+              gates={summary.gates}
+              canTransition={summary.canEdit}
+              compact
+              busy={busy}
+              onGatesUpdated={handleGatesUpdated}
+              onAnnounce={announce}
+              onTransitionExecuted={() => loadSummary()}
+            />
+            {summary.sealed ? (
+              <ReceiptVerifier
+                issueKey={summary.issueKey}
+                compact
+                busy={busy}
+                onAnnounce={announce}
+                onVerified={(result) => handleGatesUpdated(result.gates)}
+              />
             ) : null}
           </div>
 

@@ -11,7 +11,9 @@ import CalendarIcon from '@atlaskit/icon/core/calendar';
 import CheckMarkIcon from '@atlaskit/icon/core/check-mark';
 import ClockIcon from '@atlaskit/icon/core/clock';
 import CloseIcon from '@atlaskit/icon/core/close';
+import CommentIcon from '@atlaskit/icon/core/comment';
 import DeleteIcon from '@atlaskit/icon/core/delete';
+import DownloadIcon from '@atlaskit/icon/core/download';
 import EditIcon from '@atlaskit/icon/core/edit';
 import ErrorIcon from '@atlaskit/icon/core/error';
 import EyeOpenIcon from '@atlaskit/icon/core/eye-open';
@@ -22,7 +24,9 @@ import LinkExternalIcon from '@atlaskit/icon/core/link-external';
 import ListChecklistIcon from '@atlaskit/icon/core/list-checklist';
 import LockLockedIcon from '@atlaskit/icon/core/lock-locked';
 import LockUnlockedIcon from '@atlaskit/icon/core/lock-unlocked';
+import PageIcon from '@atlaskit/icon/core/page';
 import PersonIcon from '@atlaskit/icon/core/person';
+import PrinterIcon from '@atlaskit/icon/core/printer';
 import RefreshIcon from '@atlaskit/icon/core/refresh';
 import SearchIcon from '@atlaskit/icon/core/search';
 import ShieldIcon from '@atlaskit/icon/core/shield';
@@ -42,7 +46,9 @@ export type PrrIconName =
   | 'check-mark'
   | 'clock'
   | 'close'
+  | 'comment'
   | 'delete'
+  | 'download'
   | 'edit'
   | 'error'
   | 'eye-open'
@@ -53,7 +59,9 @@ export type PrrIconName =
   | 'list-checklist'
   | 'lock-locked'
   | 'lock-unlocked'
+  | 'page'
   | 'person'
+  | 'printer'
   | 'refresh'
   | 'search'
   | 'shield'
@@ -80,7 +88,9 @@ const ICON_MAP: Record<PrrIconName, typeof ClockIcon> = {
   'check-mark': CheckMarkIcon,
   clock: ClockIcon,
   close: CloseIcon,
+  comment: CommentIcon,
   delete: DeleteIcon,
+  download: DownloadIcon,
   edit: EditIcon,
   error: ErrorIcon,
   'eye-open': EyeOpenIcon,
@@ -91,7 +101,9 @@ const ICON_MAP: Record<PrrIconName, typeof ClockIcon> = {
   'list-checklist': ListChecklistIcon,
   'lock-locked': LockLockedIcon,
   'lock-unlocked': LockUnlockedIcon,
+  page: PageIcon,
   person: PersonIcon,
+  printer: PrinterIcon,
   refresh: RefreshIcon,
   search: SearchIcon,
   shield: ShieldIcon,

@@ -10,8 +10,12 @@ import type {
   CaseBundleView,
   CaseStatus,
   CaseSummaryView,
+  ClosureGateEvaluation,
   CreateCasePayload,
+  DeliveryRequest,
+  ExecuteTransitionResult,
   ExemptionCode,
+  FinalizeReleaseResult,
   IngestSourcePayload,
   WorkspaceBootstrap
 } from '../types/contracts';
@@ -20,7 +24,10 @@ import {
   computeUpheldSpans,
   projectRedactedRecord
 } from '../utils/redactionProjection';
+import { type AnnounceTone, ClosureGatePanel } from './ClosureGatePanel';
 import { ComplianceTabs } from './ComplianceTabs';
+import { FinalizeReleaseModal } from './FinalizeReleaseModal';
+import { ReceiptVerifier } from './ReleaseDeliverablesPanel';
 import { CreateCaseModal } from './CreateCaseModal';
 import { PrrIcon } from './Icons';
 import { IngestRecordModal } from './IngestRecordModal';
@@ -86,6 +93,8 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const [createOpen, setCreateOpen] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [resetDemoOpen, setResetDemoOpen] = useState(false);
+  const [finalizeMode, setFinalizeMode] = useState<'finalize' | 'retry' | null>(null);
+  const closureSyncedRef = useRef<Set<string>>(new Set());
 
   const originalScrollRef = useRef<HTMLDivElement>(null);
   const redactedScrollRef = useRef<HTMLDivElement>(null);
@@ -808,25 +817,88 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     setBusy(false);
   };
 
-  const handleSimulateGates = async (): Promise<void> => {
-    const targetIssueKey = bundle?.case.issueKey ?? readOnlySummary?.issueKey;
-    if (!targetIssueKey) return;
+  const announce = useCallback(
+    (text: string, tone: AnnounceTone): void => {
+      showFeedback({ tone, text });
+    },
+    [showFeedback]
+  );
+
+  const handleGatesUpdated = useCallback((gates: ClosureGateEvaluation): void => {
+    setBundle((prev) => (prev ? { ...prev, gates } : prev));
+    setReadOnlySummary((prev) => (prev ? { ...prev, gates } : prev));
+  }, []);
+
+  const handleTransitionExecuted = async (result: ExecuteTransitionResult): Promise<void> => {
+    const key = bundle?.case.issueKey ?? readOnlySummary?.issueKey;
+    if (!key) return;
+    if (bundle) {
+      await loadBundle(key);
+    } else {
+      await loadReadOnlySummary(key);
+    }
+    await refreshBootstrapSilent();
+    if (result.caseStatus === 'CLOSED') {
+      showFeedback({ tone: 'success', text: `${key} is closed. Its sealed receipt still verifies.` });
+    }
+  };
+
+  const handleConfirmFinalize = async (request: DeliveryRequest): Promise<FinalizeReleaseResult | null> => {
+    if (!bundle || finalizeMode === null) return null;
     setBusy(true);
-    const res = await prrApi.simulateClosureGate(targetIssueKey);
+    const res = await prrApi.finalizeRelease({
+      issueKey: bundle.case.issueKey,
+      ...(finalizeMode === 'finalize' ? { expectedCaseRevision: bundle.revision } : {}),
+      delivery: request
+    });
     setBusy(false);
     if (!res.ok) {
-      showFeedback({ tone: 'danger', text: res.message });
-      return;
+      setFinalizeMode(null);
+      if (res.errorCode === 'KVS_REVISION_CONFLICT') {
+        await loadBundle(bundle.case.issueKey);
+        showFeedback({ tone: 'warning', text: res.message });
+      } else {
+        showFeedback({ tone: 'danger', text: res.message });
+      }
+      return null;
     }
-    setBundle((prev) => (prev ? { ...prev, gates: res.data } : prev));
-    setReadOnlySummary((prev) => (prev ? { ...prev, gates: res.data } : prev));
-    showFeedback({
-      tone: res.data.passed ? 'success' : 'info',
-      text: res.data.passed
-        ? 'Live closure gate evaluation passed all 6 compliance checks.'
-        : `Closure gate evaluation: ${res.data.blockingSummary}`
-    });
+    setBundle(res.data.view);
+    await refreshBootstrapSilent();
+    showFeedback(
+      res.data.delivery
+        ? {
+            tone: res.data.delivery.fallbackReason && res.data.delivery.fallbackReason !== 'OFFICER_SELECTED_JIRA' ? 'info' : 'success',
+            text:
+              `${res.data.sealed === 'NEWLY_SEALED' ? 'Release sealed' : 'Release delivery completed'} for ${bundle.case.issueKey}. ` +
+              (res.data.delivery.channel === 'CONFLUENCE_PAGE'
+                ? 'The release package was published to Confluence.'
+                : `The release package was posted as Jira comment #${res.data.delivery.ref}.`)
+          }
+        : {
+            tone: 'warning',
+            text: `Release sealed for ${bundle.case.issueKey}, but delivery did not complete: ${res.data.deliveryError?.message ?? 'unknown error'}`
+          }
+    );
+    return res.data;
   };
+
+  // A released case whose Jira issue was closed elsewhere moves to CLOSED when an editor opens it.
+  useEffect(() => {
+    if (!bundle || !canEdit || bundle.case.status !== 'RELEASED') return;
+    const key = bundle.case.issueKey;
+    if (closureSyncedRef.current.has(key)) return;
+    closureSyncedRef.current.add(key);
+    let active = true;
+    void prrApi.syncCaseClosure(key).then(async (res) => {
+      if (!active || !res.ok || !res.data.changed) return;
+      await loadBundle(key);
+      await refreshBootstrapSilent();
+      showFeedback({ tone: 'info', text: `${key} was closed in Jira, so the released case is now closed.` });
+    });
+    return () => {
+      active = false;
+    };
+  }, [bundle, canEdit, loadBundle, refreshBootstrapSilent, showFeedback]);
 
   const handleSeedDemo = async (): Promise<void> => {
     setBusy(true);
@@ -898,6 +970,8 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const handleRefreshCase = async (): Promise<void> => {
     if (!bundle) return;
     setBusy(true);
+    // Lets a released case pick up a Jira closure made elsewhere since it was opened.
+    closureSyncedRef.current.delete(bundle.case.issueKey);
     const reloaded = await loadBundle(bundle.case.issueKey);
     await refreshBootstrapSilent();
     if (reloaded) {
@@ -937,6 +1011,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         onResetDemo={() => setResetDemoOpen(true)}
         onOpenRovo={() => void handleOpenRovo()}
         onRefreshCase={() => void handleRefreshCase()}
+        onFinalizeRelease={() => setFinalizeMode('finalize')}
       />
 
       {/* Live Feedback & Status Announcements */}
@@ -1098,45 +1173,24 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
               </div>
             </div>
 
-            <div className="prr-header-row">
-              <strong>
-                {readOnlySummary.gates.passed
-                  ? 'All 6 Statutory Closure Gates Passed'
-                  : readOnlySummary.gates.preReleasePassed
-                    ? 'Pre-Release Gates (1–5) Passed · Awaiting Final Seal'
-                    : `Closure Gate Summary (${readOnlySummary.gates.gates.filter((g) => g.passed).length}/6 passed)`}
-              </strong>
-              <button
-                type="button"
-                className="prr-btn prr-btn-sm"
-                disabled={busy}
-                onClick={() => void handleSimulateGates()}
-              >
-                <PrrIcon name="refresh" label="" />
-                Re-check Closure Gates
-              </button>
-            </div>
+            <ClosureGatePanel
+              issueKey={readOnlySummary.issueKey}
+              gates={readOnlySummary.gates}
+              canTransition={readOnlySummary.canEdit}
+              busy={busy}
+              onGatesUpdated={handleGatesUpdated}
+              onAnnounce={announce}
+              onTransitionExecuted={handleTransitionExecuted}
+            />
 
-            <div className="prr-gate-list">
-              {readOnlySummary.gates.gates.map((gate, idx) => (
-                <div
-                  key={gate.id}
-                  className="prr-gate-card"
-                  data-passed={gate.passed ? 'true' : 'false'}
-                >
-                  <PrrIcon
-                    name={gate.passed ? 'success' : 'error'}
-                    label={gate.passed ? 'Compliance check passed' : 'Gate blocked'}
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <strong className="prr-mono" style={{ fontSize: 12 }}>
-                      Gate {idx + 1}: {gate.id}
-                    </strong>
-                    <span style={{ fontSize: 12 }}>{gate.reason}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
+            {readOnlySummary.sealed ? (
+              <ReceiptVerifier
+                issueKey={readOnlySummary.issueKey}
+                busy={busy}
+                onAnnounce={announce}
+                onVerified={(result) => handleGatesUpdated(result.gates)}
+              />
+            ) : null}
           </section>
         </main>
       ) : bundle ? (
@@ -1256,7 +1310,11 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
               onResumeHold={handleResumeHold}
               onGrantExtension={handleGrantExtension}
               onSignNoResponsiveRecords={handleSignNoRecords}
-              onSimulateGates={handleSimulateGates}
+              canEdit={canEdit}
+              onAnnounce={announce}
+              onGatesUpdated={handleGatesUpdated}
+              onTransitionExecuted={handleTransitionExecuted}
+              onRetryDelivery={() => setFinalizeMode('retry')}
             />
           </main>
         </>
@@ -1279,6 +1337,19 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         onClose={() => setCreateOpen(false)}
         onSubmit={handleCreateCase}
       />
+
+      {bundle ? (
+        <FinalizeReleaseModal
+          open={finalizeMode !== null}
+          mode={finalizeMode ?? 'finalize'}
+          issueKey={bundle.case.issueKey}
+          isDemo={bundle.case.isDemo}
+          confluence={bootstrap?.confluence ?? { available: false, reason: 'NOT_INSTALLED' }}
+          busy={busy}
+          onClose={() => setFinalizeMode(null)}
+          onConfirm={handleConfirmFinalize}
+        />
+      ) : null}
 
       <ResetDemoModal
         open={resetDemoOpen}

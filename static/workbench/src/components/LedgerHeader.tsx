@@ -25,6 +25,7 @@ export interface LedgerHeaderProps {
   onResetDemo: () => void;
   onOpenRovo: () => void;
   onRefreshCase: () => void;
+  onFinalizeRelease: () => void;
 }
 
 export function statusLozengeClass(status: CaseStatus): string {
@@ -91,7 +92,8 @@ export function LedgerHeader({
   onSeedDemo,
   onResetDemo,
   onOpenRovo,
-  onRefreshCase
+  onRefreshCase,
+  onFinalizeRelease
 }: LedgerHeaderProps): React.ReactElement {
   const activeCase = bundle?.case ?? null;
   const sealed = activeCase ? isSealedStatus(activeCase.status) : false;
@@ -277,6 +279,20 @@ export function LedgerHeader({
                 </button>
               )}
 
+              {lockedForRelease && canEdit && (
+                <button
+                  type="button"
+                  className="prr-btn prr-btn-sm prr-btn-primary"
+                  data-testid="finalize-release-btn"
+                  onClick={onFinalizeRelease}
+                  disabled={busy}
+                  title="Seal the SHA-256 receipt and deliver the release package"
+                >
+                  <PrrIcon name="lock-locked" label="" />
+                  Finalize Release
+                </button>
+              )}
+
               {lockedForRelease && (
                 <button
                   type="button"
@@ -296,9 +312,9 @@ export function LedgerHeader({
               <div className="prr-banner-content">
                 <PrrIcon name="lock-locked" label="" />
                 <span>
-                  <strong>Locked for Release:</strong> All 5 pre-release gates passed. Editing
-                  records, findings, redactions, or holds is paused until you return this case to
-                  Reviewing.
+                  <strong>Locked for Release:</strong> All 5 pre-release gates passed. Use Finalize
+                  Release to seal the receipt and deliver the release package, or return this case to
+                  Reviewing to make changes.
                 </span>
               </div>
               <button

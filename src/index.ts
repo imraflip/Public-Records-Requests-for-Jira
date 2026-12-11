@@ -24,6 +24,7 @@ import {
 } from './services/caseService';
 import { ingestRecord, listConfluenceSpaces, rescanPii, searchConfluencePages } from './services/ingestionService';
 import { resetDemo, seedRealisticDemo } from './services/demoSeeder';
+import { finalizeRelease, getReleasePacket, syncCaseClosure, verifyReceiptIntegrity } from './services/releaseService';
 
 /**
  * Custom UI resolver entry point. It only builds the caller's context from the
@@ -55,7 +56,11 @@ const SERVICES: Readonly<Record<string, ServiceFn>> = Object.freeze({
   listIssueTransitions,
   executeIssueTransition,
   seedRealisticDemo,
-  resetDemo
+  resetDemo,
+  finalizeRelease,
+  verifyReceiptIntegrity,
+  getReleasePacket,
+  syncCaseClosure
 });
 
 interface ResolverRequest {

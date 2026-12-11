@@ -7,6 +7,7 @@ import api, { route } from '@forge/api';
 import { IntegrationError, asArray, asRecord, asString, readJson } from './jiraClient';
 
 const ACCEPT_HEADERS = Object.freeze({ Accept: 'application/json' });
+const JSON_HEADERS = Object.freeze({ Accept: 'application/json', 'Content-Type': 'application/json' });
 export const CONFLUENCE_PAGE_SIZE = 50;
 
 export type ConfluenceAvailability =
@@ -141,4 +142,49 @@ export async function getPageStorage(pageId: string): Promise<ConfluencePageStor
     storageXhtml: asString(asRecord(asRecord(body?.body)?.storage)?.value) ?? '',
     webui: asString(asRecord(body?._links)?.webui)
   };
+}
+
+/**
+ * Creates a current page in storage representation as the signed-in user.
+ * Any failure (missing product, denied, rejected body) raises an IntegrationError
+ * so callers can fall back without crashing.
+ */
+export async function createStoragePage(input: { spaceId: string; title: string; storageXhtml: string }): Promise<{ id: string; url: string | null }> {
+  let res;
+  try {
+    res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        spaceId: input.spaceId,
+        status: 'current',
+        title: input.title,
+        body: { representation: 'storage', value: input.storageXhtml }
+      })
+    });
+  } catch {
+    throw new IntegrationError('CONFLUENCE_UNAVAILABLE', 'Confluence is not connected on this site.', null);
+  }
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    throw new IntegrationError('CONFLUENCE_UNAVAILABLE', 'You cannot create pages in that Confluence space.', res.status);
+  }
+  if (!res.ok) {
+    throw new IntegrationError('CONFLUENCE_REQUEST_FAILED', `Confluence could not create the page (HTTP ${res.status}).`, res.status);
+  }
+  const body = asRecord(await readJson(res));
+  const id = idString(body?.id);
+  if (id === null || id.length === 0) {
+    throw new IntegrationError('CONFLUENCE_REQUEST_FAILED', 'Confluence did not return the new page.', res.status);
+  }
+  const links = asRecord(body?._links);
+  const base = asString(links?.base);
+  const webui = asString(links?.webui);
+  return { id, url: pageUrl(base, webui) };
+}
+
+/** Joins Confluence's own base and path links, accepting only an https base and a single-slash path. */
+function pageUrl(base: string | null, webui: string | null): string | null {
+  if (base === null || webui === null) return null;
+  if (base.slice(0, 8) !== 'https://' || webui.slice(0, 1) !== '/' || webui.slice(0, 2) === '//') return null;
+  return base.replace(/\/+$/, '') + webui;
 }

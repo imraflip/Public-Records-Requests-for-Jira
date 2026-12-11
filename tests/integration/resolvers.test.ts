@@ -42,7 +42,11 @@ const EXPECTED_KEYS = [
   'listIssueTransitions',
   'executeIssueTransition',
   'seedRealisticDemo',
-  'resetDemo'
+  'resetDemo',
+  'finalizeRelease',
+  'verifyReceiptIntegrity',
+  'getReleasePacket',
+  'syncCaseClosure'
 ];
 
 type Envelope = { ok: true; data: any } | { ok: false; errorCode: string; message: string; details?: Record<string, unknown> };
@@ -65,8 +69,7 @@ describe('resolver registration', () => {
   it('registers exactly the expected keys', () => {
     expect([...registry.keys].sort()).toEqual([...EXPECTED_KEYS].sort());
     expect(new Set(registry.keys).size).toBe(registry.keys.length);
-    expect(registry.keys).not.toContain('finalizeRelease');
-    expect(registry.keys).not.toContain('verifyReceiptIntegrity');
+    expect(registry.keys).toHaveLength(28);
   });
 
   it('answers ping inside the envelope', async () => {
@@ -115,7 +118,13 @@ describe('envelope', () => {
       ['resolveUserDisplayNames', { accountIds: 'bad' }],
       ['resolveUserDisplayNames', { accountIds: ['bad/id'] }],
       ['seedRealisticDemo', {}],
-      ['resetDemo', {}]
+      ['resetDemo', {}],
+      ['finalizeRelease', { issueKey: 'PRR-1', expectedCaseRevision: 1, delivery: { channel: 'EMAIL' } }],
+      ['finalizeRelease', { issueKey: 'PRR-1', expectedCaseRevision: 1, delivery: { channel: 'CONFLUENCE_PAGE', spaceId: '12/../3' } }],
+      ['finalizeRelease', { issueKey: 'PRR-1', expectedCaseRevision: 0, delivery: { channel: 'JIRA_COMMENT' } }],
+      ['verifyReceiptIntegrity', { issueKey: 'prr-1' }],
+      ['getReleasePacket', {}],
+      ['syncCaseClosure', { issueKey: 7 }]
     ];
     for (const [key, payload] of cases) {
       forge.httpCalls.length = 0;

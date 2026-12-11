@@ -15,6 +15,7 @@ import type {
   PrecedentConflict,
   PrrCase,
   RedactionItem,
+  ReleaseDelivery,
   ResponsiveRecord,
   StatutoryExtension
 } from '../domain/types';
@@ -39,6 +40,7 @@ import {
   listAllPrecedents,
   listCases,
   loadCaseBundle,
+  markCaseClosed,
   putCase,
   putConflicts,
   putFindings,
@@ -49,6 +51,7 @@ import {
   createIssue,
   executeTransition,
   getIssueBasics,
+  getIssueStatusCategory,
   getMyPermissions,
   getMyProfile,
   getMyTimeZone,
@@ -98,7 +101,12 @@ export type ServiceErrorCode =
   | 'NON_VERBATIM_QUOTE'
   | 'EMPTY_QUOTE'
   | 'OFFSET_MISMATCH'
-  | 'SOURCE_TOO_LARGE';
+  | 'SOURCE_TOO_LARGE'
+  | 'CASE_NOT_READY_FOR_RELEASE'
+  | 'REDACTED_OUTPUT_LEAK'
+  | 'CASE_NOT_SEALED'
+  | 'PACKET_TOO_LARGE'
+  | 'RECEIPT_INTEGRITY_FAILED';
 
 export class ServiceError extends Error {
   readonly code: ServiceErrorCode;
@@ -272,6 +280,24 @@ export interface ReceiptView {
   sealedAt: string;
   deliveryChannel?: 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
   deliveryRef?: string;
+  /** Present once the release package has been delivered. */
+  delivery?: ReleaseDelivery;
+}
+
+/** The recorded delivery, or one mapped from the legacy channel/ref fields of older receipts. */
+export function receiptDelivery(receipt: NonNullable<CaseBundle['receipt']>): ReleaseDelivery | null {
+  if (receipt.delivery !== undefined) return receipt.delivery;
+  if (receipt.deliveryChannel !== undefined && receipt.deliveryRef !== undefined) {
+    return {
+      channel: receipt.deliveryChannel,
+      ref: receipt.deliveryRef,
+      url: null,
+      deliveredAt: receipt.sealedAt,
+      deliveredBy: receipt.payload.officerAccountId,
+      fallbackReason: null
+    };
+  }
+  return null;
 }
 
 export interface CaseView {
@@ -297,6 +323,8 @@ export interface CaseSummaryView {
   gates: ClosureGateEvaluation;
   sealed: boolean;
   isDemo: boolean;
+  /** Whether the caller may edit this issue (drives edit-only controls in compact views). */
+  canEdit: boolean;
 }
 
 export function todayFor(c: Pick<PrrCase, 'timeZone'>, nowIso: string): string {
@@ -323,6 +351,8 @@ export function buildCaseView(bundle: CaseBundle, hashKey: string, nowIso: strin
   let receiptView: ReceiptView | null = null;
   if (receipt !== null) {
     receiptView = { sha256: receipt.sha256, sealedAt: receipt.sealedAt };
+    const delivered = receiptDelivery(receipt);
+    if (delivered !== null) receiptView.delivery = delivered;
     if (receipt.deliveryChannel !== undefined) receiptView.deliveryChannel = receipt.deliveryChannel;
     if (receipt.deliveryRef !== undefined) receiptView.deliveryRef = receipt.deliveryRef;
   }
@@ -339,7 +369,7 @@ export function buildCaseView(bundle: CaseBundle, hashKey: string, nowIso: strin
   };
 }
 
-export function buildSummaryView(bundle: CaseBundle, hashKey: string, nowIso: string): CaseSummaryView {
+export function buildSummaryView(bundle: CaseBundle, hashKey: string, nowIso: string, canEdit = false): CaseSummaryView {
   return {
     tracked: true,
     issueKey: bundle.case.issueKey,
@@ -354,7 +384,8 @@ export function buildSummaryView(bundle: CaseBundle, hashKey: string, nowIso: st
     },
     gates: evaluateClosureGates(bundle, hashKey),
     sealed: isSealedStatus(bundle.case.status),
-    isDemo: bundle.case.isDemo
+    isDemo: bundle.case.isDemo,
+    canEdit
   };
 }
 
@@ -373,7 +404,7 @@ export interface LoadedCase {
   revisions: BundleRevisions;
 }
 
-function caseNotFound(): ServiceError {
+export function caseNotFound(): ServiceError {
   return new ServiceError('CASE_NOT_FOUND', 'No public records case is tracked for this issue.');
 }
 
@@ -742,7 +773,7 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
       const hashKey = await getOrCreateHashKey();
       for (const c of tracked) {
         const loaded = await loadCaseBundle(c.issueKey);
-        if (loaded !== null) cases.push(buildSummaryView(loaded.bundle, hashKey, actor.nowIso));
+        if (loaded !== null) cases.push(buildSummaryView(loaded.bundle, hashKey, actor.nowIso, canEdit));
       }
     }
   }
@@ -789,10 +820,11 @@ export async function getCaseBundle(actor: ActorContext, raw: unknown): Promise<
 
 export async function getCaseSummary(actor: ActorContext, raw: unknown): Promise<CaseSummaryView | { tracked: false }> {
   const issueKey = issueKeyField(payloadObject(raw));
-  await authorizeIssue(issueKey, 'SUMMARY');
+  const perms = await getMyPermissions({ issueKey }, [PERMISSION_BROWSE, PERMISSION_EDIT]);
+  if (perms[PERMISSION_BROWSE] !== true) throw denied();
   const loaded = await loadCaseBundle(issueKey);
   if (loaded === null) return { tracked: false };
-  return buildSummaryView(loaded.bundle, await getOrCreateHashKey(), actor.nowIso);
+  return buildSummaryView(loaded.bundle, await getOrCreateHashKey(), actor.nowIso, perms[PERMISSION_EDIT] === true);
 }
 
 export async function simulateClosureGate(_actor: ActorContext, raw: unknown): Promise<ClosureGateEvaluation> {
@@ -1239,11 +1271,51 @@ export async function listIssueTransitions(_actor: ActorContext, raw: unknown): 
   return { transitions: await listTransitions(issueKey) };
 }
 
-export async function executeIssueTransition(_actor: ActorContext, raw: unknown): Promise<{ executed: true }> {
+export async function executeIssueTransition(
+  actor: ActorContext,
+  raw: unknown
+): Promise<{ executed: true; caseStatus: CaseStatus | null }> {
   const p = payloadObject(raw);
   const issueKey = issueKeyField(p);
   const transitionId = patternField(p, 'transitionId', TRANSITION_ID_PATTERN);
   await authorizeIssue(issueKey, 'SENSITIVE');
   await executeTransition(issueKey, transitionId);
-  return { executed: true };
+  // The transition already happened in Jira: a failed sync never turns it into a failure.
+  let caseStatus: CaseStatus | null = null;
+  try {
+    caseStatus = (await syncReleasedClosure(issueKey, actor.nowIso))?.status ?? null;
+  } catch (err) {
+    console.error('PRR closure sync failed', err instanceof Error ? err.name : typeof err);
+    try {
+      caseStatus = (await getCase(issueKey))?.status ?? null;
+    } catch {
+      caseStatus = null;
+    }
+  }
+  return { executed: true, caseStatus };
+}
+
+/**
+ * RELEASED → CLOSED once the Jira issue sits in the done status category.
+ * Returns null for an untracked issue. Retries once on a revision conflict.
+ * Sealed data is never touched, so the receipt keeps verifying.
+ */
+export async function syncReleasedClosure(issueKey: string, nowIso: string): Promise<{ status: CaseStatus; changed: boolean } | null> {
+  let current = await getCase(issueKey);
+  if (current === null) return null;
+  if (current.status !== 'RELEASED') return { status: current.status, changed: false };
+  if ((await getIssueStatusCategory(issueKey)) !== 'done') return { status: current.status, changed: false };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const closed = await markCaseClosed(issueKey, current.revision, nowIso);
+      return { status: closed.status, changed: true };
+    } catch (err) {
+      if (!(err instanceof DomainError && err.code === 'KVS_REVISION_CONFLICT') || attempt === 1) throw err;
+      const reread: PrrCase | null = await getCase(issueKey);
+      if (reread === null) return null;
+      if (reread.status !== 'RELEASED') return { status: reread.status, changed: false };
+      current = reread;
+    }
+  }
+  return { status: current.status, changed: false };
 }

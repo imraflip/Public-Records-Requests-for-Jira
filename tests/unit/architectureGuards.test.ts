@@ -109,7 +109,8 @@ describe('architecture guards', () => {
       expect(SERVICES.map((f) => f.path).sort()).toEqual([
         'src/services/caseService.ts',
         'src/services/demoSeeder.ts',
-        'src/services/ingestionService.ts'
+        'src/services/ingestionService.ts',
+        'src/services/releaseService.ts'
       ]);
       expect(offenders(SERVICES, /from\s*['"]@forge\//)).toEqual([]);
     });
@@ -130,6 +131,16 @@ describe('architecture guards', () => {
           expect(text.slice(m.index + m[0].length, m.index + m[0].length + 6), `${f.path} at ${m.index}`).toBe('route`');
         }
       }
+    });
+
+    it('keeps the workflow validator on storage and pure domain code only', () => {
+      const validator = FILES.find((f) => f.path === 'src/workflow/closureGateValidator.ts');
+      expect(validator).toBeDefined();
+      const specs = [...validator!.text.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+      expect(specs.sort()).toEqual(['../domain/closureGate', '../domain/types', '../storage/kvsRepository']);
+      const text = stripComments(validator!.text);
+      expect(text).not.toMatch(/@forge\/api|services\/|integrations\/|request(?:Jira|Confluence)/);
+      expect(text).not.toMatch(/\b(?:put|commit|append|record|mark|claim|delete|batchSet)\w*\(/);
     });
 
     it('makes no app-scoped product calls', () => {
@@ -207,6 +218,7 @@ describe('architecture guards', () => {
         'write:jira-work',
         'read:jira-user',
         'read:page:confluence',
+        'write:page:confluence',
         'read:space:confluence'
       ]);
     });
@@ -226,7 +238,8 @@ describe('architecture guards', () => {
       redactionEngine: ['types', 'normalizer', 'exemptions'],
       precedentEngine: ['types', 'normalizer', 'exemptions', 'redactionEngine'],
       receiptEngine: ['types', 'normalizer', 'exemptions', 'redactionEngine'],
-      closureGate: ['types', 'normalizer', 'exemptions', 'redactionEngine', 'receiptEngine']
+      closureGate: ['types', 'normalizer', 'exemptions', 'redactionEngine', 'receiptEngine'],
+      releaseDocuments: ['types', 'normalizer', 'exemptions', 'redactionEngine', 'clockEngine']
     };
 
     const edges = new Map<string, string[]>();
@@ -270,6 +283,28 @@ describe('architecture guards', () => {
       };
       for (const node of edges.keys()) visit(node, []);
       expect(cycles).toEqual([]);
+    });
+  });
+
+  describe('per-case UI state', () => {
+    const UI = join(ROOT, 'static/workbench/src/components');
+    const cases: Array<{ file: string; component: string; key: string }> = [
+      { file: 'ClosureGatePanel.tsx', component: 'ClosureGatePanel', key: 'props.issueKey' },
+      { file: 'ReleaseDeliverablesPanel.tsx', component: 'ReceiptVerifier', key: 'props.issueKey' },
+      { file: 'ReleaseDeliverablesPanel.tsx', component: 'ReleaseDeliverablesPanel', key: 'props.bundle.case.issueKey' }
+    ];
+
+    it.each(cases)('$component remounts per case and drops late responses', ({ file, component, key }) => {
+      const text = readFileSync(join(UI, file), 'utf8');
+      const exported = new RegExp(
+        `export function ${component}\\(props: ${component}Props\\): React\\.ReactElement \\{\\s*return <${component}Body key=\\{${key.split('.').join('\\.')}\\} \\{\\.\\.\\.props\\} />;`
+      );
+      expect(text).toMatch(exported);
+      const body = text.slice(text.indexOf(`function ${component}Body(`));
+      const awaits = body.match(/= await prrApi\.\w+\(/g) ?? [];
+      const guarded = body.match(/= await prrApi\.\w+\([^\n]*\);\n\s*if \(!liveRef\.current\)/g) ?? [];
+      expect(awaits.length).toBeGreaterThan(0);
+      expect(guarded).toHaveLength(awaits.length);
     });
   });
 });

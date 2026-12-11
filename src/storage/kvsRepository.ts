@@ -12,6 +12,7 @@ import type {
   PrecedentEntry,
   PrrCase,
   RedactionItem,
+  ReleaseDelivery,
   ReleaseReceipt,
   ResponsiveRecord,
   VersionedList
@@ -457,6 +458,84 @@ export async function commitSeal(input: {
   }
   await kvs.transact().set(caseKey, sealedCase).set(receiptKey, receipt).execute();
   return sealedCase;
+}
+
+// ---------------------------------------------------------------------------
+// Delivery metadata & closure (outside the sealed payload)
+// ---------------------------------------------------------------------------
+
+export const DELIVERY_CLAIM_TTL_MS = 60_000;
+
+function requireReceipt(receipt: ReleaseReceipt | undefined): ReleaseReceipt {
+  if (receipt === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'No sealed receipt exists for this case');
+  }
+  return receipt;
+}
+
+/**
+ * First writer wins: a delivery already on the receipt is returned unchanged.
+ * Only delivery fields change; sha256, canonicalJson, payload and sealedAt are
+ * copied byte for byte. Any outstanding delivery claim is cleared.
+ */
+export async function recordReceiptDelivery(issueKey: string, delivery: ReleaseDelivery): Promise<ReleaseDelivery> {
+  const key = prrKeys.receipt(issueKey);
+  const receipt = requireReceipt(await kvs.get<ReleaseReceipt>(key));
+  if (receipt.delivery !== undefined) return receipt.delivery;
+  const next: ReleaseReceipt = { ...receipt, delivery };
+  delete next.deliveryClaim;
+  await setChecked(key, next);
+  return delivery;
+}
+
+export type DeliveryClaimResult =
+  | { claimed: true; token: string }
+  | { claimed: false; reason: 'ALREADY_DELIVERED'; delivery: ReleaseDelivery }
+  | { claimed: false; reason: 'IN_PROGRESS' };
+
+/**
+ * Marks the receipt as being delivered by this caller. Refused when a delivery is
+ * recorded or another claim is younger than the TTL. After writing, the claim is
+ * re-read and kept only if it is still this caller's, so of two callers racing
+ * through the read at once only the last writer proceeds. Plain KVS has no
+ * conditional write, so a narrow window between read and write remains.
+ */
+export async function claimReceiptDelivery(issueKey: string, accountId: string, nowIso: string): Promise<DeliveryClaimResult> {
+  const key = prrKeys.receipt(issueKey);
+  const receipt = requireReceipt(await kvs.get<ReleaseReceipt>(key));
+  if (receipt.delivery !== undefined) return { claimed: false, reason: 'ALREADY_DELIVERED', delivery: receipt.delivery };
+  const claim = receipt.deliveryClaim;
+  if (claim !== undefined) {
+    const age = Date.parse(nowIso) - Date.parse(claim.at);
+    // Absolute age: a claim stamped slightly ahead by another instance's clock is still fresh.
+    if (Number.isFinite(age) && Math.abs(age) < DELIVERY_CLAIM_TTL_MS) return { claimed: false, reason: 'IN_PROGRESS' };
+  }
+  const token = randomBytes(12).toString('hex');
+  await setChecked(key, { ...receipt, deliveryClaim: { by: accountId, at: nowIso, token } });
+  const after = requireReceipt(await kvs.get<ReleaseReceipt>(key));
+  if (after.delivery !== undefined) return { claimed: false, reason: 'ALREADY_DELIVERED', delivery: after.delivery };
+  if (after.deliveryClaim?.token !== token) return { claimed: false, reason: 'IN_PROGRESS' };
+  return { claimed: true, token };
+}
+
+/** Drops this caller's claim after a failed delivery so an immediate retry is possible. */
+export async function releaseReceiptDeliveryClaim(issueKey: string, token: string): Promise<void> {
+  const key = prrKeys.receipt(issueKey);
+  const receipt = await kvs.get<ReleaseReceipt>(key);
+  if (receipt === undefined || receipt.deliveryClaim?.token !== token) return;
+  const next: ReleaseReceipt = { ...receipt };
+  delete next.deliveryClaim;
+  await setChecked(key, next);
+}
+
+/** RELEASED → CLOSED under the case revision claim. Sealed data is copied unchanged. */
+export async function markCaseClosed(issueKey: string, expectedRevision: number, closedAt: string): Promise<PrrCase> {
+  const current = await kvs.get<PrrCase>(prrKeys.case(issueKey));
+  if (current === undefined) throw new DomainError('INVALID_ARGUMENT', 'No case exists for this issue');
+  if (current.status !== 'RELEASED') {
+    throw new DomainError('INVALID_CASE_TRANSITION', `Case cannot move from ${current.status} to CLOSED`, { from: current.status, to: 'CLOSED' });
+  }
+  return putCase({ ...current, status: 'CLOSED', closedAt }, expectedRevision);
 }
 
 // ---------------------------------------------------------------------------

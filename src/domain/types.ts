@@ -203,6 +203,8 @@ export interface PrrCase {
   officerAccountId: string | null;
   isDemo: boolean;
   demoSeedId: string | null;
+  /** Set when a released case moves to CLOSED after its Jira issue reaches a done status. */
+  closedAt?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,14 +346,41 @@ export interface ReceiptPayload {
   redactedOutputHash: string;
 }
 
+export type DeliveryChannel = 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
+
+export interface ReleaseDelivery {
+  channel: DeliveryChannel;
+  /** Confluence page id or Jira comment id. */
+  ref: string;
+  /** Confluence page link; null for Jira comments. */
+  url: string | null;
+  deliveredAt: string;
+  deliveredBy: string;
+  fallbackReason: 'CONFLUENCE_UNAVAILABLE' | 'CONFLUENCE_PUBLISH_FAILED' | 'OFFICER_SELECTED_JIRA' | null;
+}
+
+/** A short-lived marker that one caller is publishing the deliverable. */
+export interface ReleaseDeliveryClaim {
+  by: string;
+  at: string;
+  token: string;
+}
+
+/**
+ * Delivery metadata sits outside payload and canonicalJson, so recording it
+ * never changes the sealed digest.
+ */
 export interface ReleaseReceipt {
   issueKey: string;
   sha256: string;
   canonicalJson: string;
   payload: ReceiptPayload;
   sealedAt: string;
-  deliveryChannel?: 'CONFLUENCE_PAGE' | 'JIRA_COMMENT_FALLBACK';
+  /** Legacy delivery fields, still read for older receipts. */
+  deliveryChannel?: DeliveryChannel;
   deliveryRef?: string;
+  delivery?: ReleaseDelivery;
+  deliveryClaim?: ReleaseDeliveryClaim;
 }
 
 // ---------------------------------------------------------------------------
