@@ -7,6 +7,7 @@ import type {
 } from '../types/contracts';
 import { isSealedStatus } from '../types/contracts';
 import { PrrIcon } from './Icons';
+import { AI_DISCLAIMER } from '../utils/proposalLabels';
 
 export interface LedgerHeaderProps {
   projectKey: string | null;
@@ -227,17 +228,23 @@ export function LedgerHeader({
               </span>
 
               {rovoAvailable ? (
-                <button
-                  type="button"
-                  className="prr-btn prr-btn-sm"
-                  data-testid="ask-rovo-btn"
-                  onClick={onOpenRovo}
-                  disabled={busy}
-                  title="Open Public Records Officer in Rovo to analyze FOIA exemptions and cross-case precedents"
-                >
-                  <PrrIcon name="ai-agent" label="Public Records Officer" />
-                  Ask Public Records Officer
-                </button>
+                <span className="prr-ask-group">
+                  <button
+                    type="button"
+                    className="prr-btn prr-btn-sm"
+                    data-testid="ask-rovo-btn"
+                    onClick={onOpenRovo}
+                    disabled={busy}
+                    aria-describedby="prr-ask-disclaimer"
+                    title="Open Public Records Officer in Rovo to analyze FOIA exemptions and cross-case precedents"
+                  >
+                    <PrrIcon name="ai-agent" label="Public Records Officer" />
+                    Ask Public Records Officer
+                  </button>
+                  <span id="prr-ask-disclaimer" className="prr-ask-disclaimer" data-testid="ai-disclaimer-ask">
+                    {AI_DISCLAIMER}
+                  </span>
+                </span>
               ) : null}
 
               <button

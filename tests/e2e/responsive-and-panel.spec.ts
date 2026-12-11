@@ -65,18 +65,18 @@ test.describe('Responsive Layout, Issue Panel, Viewer Isolation, Iframe Guard & 
     await expect(page.getByTestId('original-source-pane')).toBeVisible();
     await expect(page.getByTestId('redacted-preview-pane')).toBeHidden();
 
-    // Focus P-03 in Original Source
-    await page.getByTestId('original-source-pane').getByRole('button', { name: 'P-03' }).click();
+    // Focus P-04 in Original Source
+    await page.getByTestId('original-source-pane').getByRole('button', { name: 'P-04' }).click();
     await expect(
-      page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-03"]')
+      page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-04"]')
     ).toHaveAttribute('data-focused', 'true');
 
-    // Switch to Live Redacted Preview -> P-03 remains focused
+    // Switch to Live Redacted Preview -> P-04 remains focused
     await tabs.getByRole('tab', { name: /Live Redacted Preview/i }).click();
     await expect(page.getByTestId('redacted-preview-pane')).toBeVisible();
     await expect(page.getByTestId('original-source-pane')).toBeHidden();
     await expect(
-      page.getByTestId('redacted-preview-pane').locator('[data-paragraph-id="P-03"]')
+      page.getByTestId('redacted-preview-pane').locator('[data-paragraph-id="P-04"]')
     ).toHaveAttribute('data-focused', 'true');
 
     // Switch to Vaughn Log & Gate
@@ -211,7 +211,7 @@ test.describe('Responsive Layout, Issue Panel, Viewer Isolation, Iframe Guard & 
     await expect(p1.getByTestId('manual-redaction-form')).toHaveCount(0);
 
     // Uphold a proposal so all 4 layers (PII, Rovo, Upheld, Conflict) + black bar are present for contrast checks
-    const p7 = page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-07"]');
+    const p7 = page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-08"]');
     await p7.getByRole('button', { name: /^Uphold$/i }).click();
 
     const blackBar = page.getByTestId('redacted-preview-pane').getByTestId('black-bar').first();

@@ -29,7 +29,10 @@ export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_P
 export type PiiType = 'SSN' | 'PAYMENT_CARD' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
 export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED' | 'COVERED_BY_REDACTION';
 
-export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT';
+export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT' | 'SAMPLE_PROPOSAL';
+
+/** SEEN: the gate ran in this project. NOT_SEEN: no evidence yet. MISSING: Jira closed a blocked case. */
+export type GateAttachment = 'SEEN' | 'NOT_SEEN' | 'MISSING';
 export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED' | 'SUPERSEDED';
 
 export type ConflictType = 'WAIVER_WARNING' | 'CONSISTENCY_CONFLICT';
@@ -321,6 +324,7 @@ export interface CaseBundleView {
   gates: ClosureGateEvaluation;
   receipt: ReceiptView | null;
   revision: number;
+  gateAttachment?: GateAttachment;
 }
 
 export interface CaseSummaryView {
@@ -339,6 +343,9 @@ export interface CaseSummaryView {
   sealed: boolean;
   isDemo: boolean;
   canEdit: boolean;
+  gateAttachment?: GateAttachment;
+  /** Jira administrators may attach or remove the closure gate. */
+  canManageGate?: boolean;
 }
 
 export type CaseSummaryResponse = CaseSummaryView | { tracked: false };
@@ -368,7 +375,7 @@ export interface ConfluenceListing<T> {
 export interface WorkspaceBootstrap {
   projectKey: string | null;
   currentUser: { accountId: string; displayName: string | null; timeZone: string | null };
-  permissions: { canEdit: boolean; canCreate: boolean };
+  permissions: { canEdit: boolean; canCreate: boolean; canManageGate?: boolean };
   confluence: ConfluenceAvailability;
   cases: CaseSummaryView[];
   demo: { seeded: boolean; entries: Array<{ demoSeedId: string; issueKey: string }> };
@@ -429,6 +436,34 @@ export interface IssueTransition {
 export interface ExecuteTransitionResult {
   executed: true;
   caseStatus: CaseStatus | null;
+  gateAttachment?: GateAttachment;
+}
+
+export interface GateAttachPlan {
+  issueKey: string;
+  projectKey: string;
+  projectName: string;
+  workflow: { id: string; name: string; versionId: string; versionNumber: number; teamManaged: boolean };
+  transitions: Array<{ id: string; name: string; toStatusName: string; hasGate: boolean }>;
+  otherGatedTransitions: Array<{ id: string; name: string }>;
+  otherProjects: Array<{ key: string; name: string }>;
+  otherProjectsMore: number;
+  attachable: boolean;
+  removable: boolean;
+  blockedReason: string | null;
+}
+
+export interface GateChangeResult {
+  changedTransitions: number;
+  gateAttachment: GateAttachment;
+  plan: GateAttachPlan | null;
+}
+
+export interface GateChangePayload {
+  issueKey: string;
+  workflowId: string;
+  versionId: string;
+  versionNumber: number;
 }
 
 export type DeliveryRequest = { channel: 'CONFLUENCE_PAGE'; spaceId: string } | { channel: 'JIRA_COMMENT' };
@@ -465,6 +500,7 @@ export interface ReleasePacket {
 export interface CaseClosureSync {
   status: CaseStatus;
   changed: boolean;
+  gateAttachment?: GateAttachment;
 }
 
 export interface UntrackCaseResult {

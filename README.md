@@ -21,28 +21,49 @@
   3. **Live Receipt Verifier**: Recomputes the canonical SHA-256 digest from stored KVS state on demand to detect tampering.
 - **Fresh-Site Ergonomics**: Dynamic Jira `createmeta` issue-type lookup with project fallback (zero hardcoded issue-type names or IDs), Confluence-disconnected fallback, and an idempotent 3-scenario **Seed Realistic Demo** / **Reset Demo** workflow. *(Note: the demo index is installation-wide so re-seeding stays idempotent across projects; the Reset Demo confirmation dialog lists every indexed demo issue key prior to deletion.)*
 
-## Required Permissions (7 Least-Privilege Scopes)
+## Required Permissions (8 Least-Privilege Scopes)
 
-`manifest.yml` declares zero `permissions.external` entries and strictly seven Atlassian scopes:
+`manifest.yml` declares zero `permissions.external` entries and strictly eight Atlassian scopes:
 
 | Scope | Purpose |
 | --- | --- |
 | `storage:app` | Persist PRR cases, normalized records, findings, redactions, conflicts, precedents, sealed receipts, and installation HMAC secret in `@forge/kvs` |
 | `read:jira-work` | Query `createmeta`, permissions, issue threads/comments, and workflow transitions as the signed-in user |
 | `write:jira-work` | Create PRR/demo issues, execute workflow transitions, post Jira-comment release fallbacks, and clean up demo issues |
+| `manage:jira-configuration` | Read the request's workflow and, only when a Jira administrator confirms it, add or remove the Closure Gate rule on its transitions into Done |
 | `read:jira-user` | Read the signed-in user's time zone/display name and resolve officer display names (never storing avatars or emails) |
 | `read:page:confluence` | Search and import live Confluence pages when Confluence is installed (`app.compatibility.confluence.required: false`) |
 | `write:page:confluence` | Publish Confluence Release Package pages upon release finalization |
 | `read:space:confluence` | List accessible Confluence spaces for ingestion and release publishing pickers |
 
-## Configuring the Hard Closure Gate Validator
+## Attach the Closure Gate
 
-The `prr-closure-gate-validator` (`Public Records Closure Gate`) module supports both **company-managed** and **team-managed** Jira projects:
+Jira only blocks closing a request once the `Public Records Closure Gate` validator is on the workflow's transitions into Done. Until then, the Closure Gate tab and the issue panel show a notice that the gate has not run in this project, and a red warning if a request was closed while its gates were still blocked.
 
-- **Company-managed projects**: Go to **Project settings → Workflows**, edit the workflow, select the transition into your **Done** status category, open **Validators → Add validator**, and select **Public Records Closure Gate**.
-- **Team-managed projects**: Go to **Project settings → Issue types → Edit workflow**, select the transition into your **Done** status, open **Rules → Add rule → Validate details**, and add **Public Records Closure Gate**.
+**One click (Jira administrators):**
 
-Attach the validator only to transitions into the Done category. Non-PRR Jira issues pass through immediately (`{ result: true }`).
+1. Open the request in the workbench and go to the Closure Gate tab.
+2. Select **Attach the Closure Gate**.
+3. Review the project, workflow, transitions, and any other projects that share the workflow.
+4. Confirm. Only the Closure Gate rule is added; every other rule stays as it is. **Remove the Closure Gate** in the same place takes it off again.
+
+**By hand, company-managed projects:**
+
+1. Open **Space settings**, then **Workflows**.
+2. Select **Edit workflow** next to the workflow for the work type.
+3. Select the transition into Done.
+4. Select **Add rule** and choose **Public Records Closure Gate**.
+5. Select **Update workflow**.
+
+**By hand, team-managed projects:**
+
+1. Open **Space settings**, then **Work types**.
+2. Choose the work type used for requests and select **Edit workflow**.
+3. Select the transition into Done.
+4. Select **Add rule** and choose **Public Records Closure Gate**.
+5. Select **Update workflow**.
+
+Attach the validator only to transitions into the Done category. Issues that are not tracked requests pass through immediately (`{ result: true }`).
 
 ## Prerequisites
 

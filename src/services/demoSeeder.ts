@@ -56,11 +56,19 @@ import {
 export const DEMO_SEED_IDS = Object.freeze(['demo-prior-contract-precedent', 'demo-bridge-inspection', 'demo-incident-hold'] as const);
 export type DemoSeedId = (typeof DEMO_SEED_IDS)[number];
 
-export const DEMO_ROVO_PROPOSER = 'rovo-agent';
+/** Proposer id of seeded sample proposals: never an agent, so they cannot pass for live AI output. */
+export const DEMO_SAMPLE_PROPOSER = 'sample-data';
 export const DEMO_ARCHIVED_COMMENT = '[Demo Archived] This demo request was removed from Public Records Requests.';
 
 /** Released in the precedent case and repeated verbatim in the bridge case. */
 export const DEMO_RELEASED_SENTENCE = 'The steel girder replacement schedule was approved by the Public Works Committee.';
+/**
+ * Clearly withholdable (medical information about a named person) yet invisible to
+ * the deterministic PII scanner and left without a proposal, so the agent has to
+ * find it live.
+ */
+export const DEMO_LIVE_REVIEW_PARAGRAPH =
+  'During the March site visit, Inspector R. Alvarez reported being on medical leave after knee surgery and asked that the follow-up be rescheduled.';
 /** Withheld under b(4) in the precedent case and left unredacted in the bridge case. */
 export const DEMO_WITHHELD_FORMULA = 'Vendor escalation formula: base unit price times 1.035 per quarter';
 
@@ -124,6 +132,7 @@ const BRIDGE_SCENARIO = defineScenario({
   custodianLabel: 'Bridge Maintenance Division',
   paragraphs: [
     'Consolidated inspection file and repair bid summary for the Elm Creek bridge.',
+    DEMO_LIVE_REVIEW_PARAGRAPH,
     'Lead inspector J. Miller (SSN 412-55-8192) can be reached at j.miller@cityworks.example or (555) 234-8910.',
     'Correspondence for the inspector is mailed to 742 Evergreen Terrace in the north district.',
     'Retainage payments are deposited to Account #: 8842-9910-4421 at the municipal treasury.',
@@ -222,7 +231,7 @@ function demoRedaction(
   const verified = verifyVerbatimQuote(paragraph.text, spec.quote);
   if (!verified.ok) throw new ServiceError(verified.errorCode, 'Demo quote failed verbatim verification.');
   validateUpheldJustification(spec.exemptionCode, spec.rationale, verified.exactQuote);
-  const source: RedactionItem['source'] = decision === 'UPHELD' ? 'OFFICER_MANUAL' : 'ROVO_AGENT';
+  const source: RedactionItem['source'] = decision === 'UPHELD' ? 'OFFICER_MANUAL' : 'SAMPLE_PROPOSAL';
   const item: RedactionItem = {
     id: redactionId({
       issueKey: record.issueKey,
@@ -243,7 +252,7 @@ function demoRedaction(
     rationale: spec.rationale,
     source,
     humanDecision: decision,
-    proposedBy: decision === 'UPHELD' ? actor.accountId : DEMO_ROVO_PROPOSER,
+    proposedBy: decision === 'UPHELD' ? actor.accountId : DEMO_SAMPLE_PROPOSER,
     proposedAt: actor.nowIso
   };
   if (decision === 'UPHELD') {

@@ -530,33 +530,35 @@ describe('RELEASED -> CLOSED sync', () => {
   it('closes a released case once its issue is done, keeping the receipt valid', async () => {
     const { rev } = await readyCase();
     data(await finalize(rev));
-    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' }))).toEqual({ executed: true, caseStatus: 'RELEASED' });
+    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' }))).toEqual({ executed: true, caseStatus: 'RELEASED', gateAttachment: 'NOT_SEEN' });
     expect(storedCase().status).toBe('RELEASED');
 
     const receiptBefore = JSON.stringify(storedReceipt());
-    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '31' }))).toEqual({ executed: true, caseStatus: 'CLOSED' });
+    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '31' }))).toEqual({ executed: true, caseStatus: 'CLOSED', gateAttachment: 'NOT_SEEN' });
     expect(storedCase()).toMatchObject({ status: 'CLOSED', closedAt: actor().nowIso });
     expect(JSON.stringify(storedReceipt())).toBe(receiptBefore);
     expect(data(await run(verifyReceiptIntegrity as Fn, { issueKey: KEY })).verification.valid).toBe(true);
-    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'CLOSED', changed: false });
+    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'CLOSED', changed: false, gateAttachment: 'NOT_SEEN' });
     // A sealed, closed case still resumes delivery without re-sealing.
     expect(data(await finalize(undefined)).sealed).toBe('ALREADY_SEALED');
   });
 
   it('syncs on demand and is a no-op before release', async () => {
     const { rev } = await readyCase();
-    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'READY_FOR_RELEASE', changed: false });
+    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'READY_FOR_RELEASE', changed: false, gateAttachment: 'NOT_SEEN' });
+    // Done in Jira while the gates still block: the validator is not on that transition.
     forge.site.issues.get(KEY)!.statusCategory = 'done';
-    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'READY_FOR_RELEASE', changed: false });
+    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'READY_FOR_RELEASE', changed: false, gateAttachment: 'MISSING' });
+    expect(JSON.parse(forge.snapshot()['prr:gate-missing:PRR']!)).toEqual({ detectedAt: actor().nowIso, issueKey: KEY });
     data(await finalize(rev));
-    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'CLOSED', changed: true });
+    expect(data(await run(syncCaseClosure as Fn, { issueKey: KEY }))).toEqual({ status: 'CLOSED', changed: true, gateAttachment: 'MISSING' });
   });
 
   it('never fails a transition because the sync failed', async () => {
     const { rev } = await readyCase();
     data(await finalize(rev));
     forge.kvsFaults.failSetKeys.add(`prr:case:${KEY}`);
-    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '31' }))).toEqual({ executed: true, caseStatus: 'RELEASED' });
+    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '31' }))).toEqual({ executed: true, caseStatus: 'RELEASED', gateAttachment: 'NOT_SEEN' });
   });
 });
 

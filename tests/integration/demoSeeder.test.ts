@@ -10,6 +10,7 @@ import {
   DEMO_ARCHIVED_COMMENT,
   DEMO_EXTENSION_BASIS,
   DEMO_HOLD_REASON,
+  DEMO_LIVE_REVIEW_PARAGRAPH,
   DEMO_RELEASED_SENTENCE,
   DEMO_WITHHELD_FORMULA,
   resetDemo,
@@ -105,6 +106,17 @@ describe('seedRealisticDemo', () => {
     expect(forge.store.get('prr:demo:index')).toMatchObject({ entries: result.entries });
   });
 
+  it('stores no seeded redaction as an agent proposal: pending samples are SAMPLE_PROPOSAL, upheld ones are manual', async () => {
+    await seed();
+    const stored = Object.entries(forge.snapshot())
+      .filter(([k]) => k.startsWith('prr:redactions:'))
+      .flatMap(([, v]) => (JSON.parse(v) as { items: Array<{ source: string; humanDecision: string; proposedBy: string }> }).items);
+    expect(stored.length).toBeGreaterThan(0);
+    expect(stored.filter((r) => r.source === 'ROVO_AGENT')).toEqual([]);
+    expect(stored.filter((r) => r.proposedBy === 'rovo-agent')).toEqual([]);
+    for (const r of stored) expect(r.source).toBe(r.humanDecision === 'PENDING' ? 'SAMPLE_PROPOSAL' : 'OFFICER_MANUAL');
+  });
+
   it('re-seeding makes no Jira issues and leaves every stored byte unchanged', async () => {
     await seed();
     const before = forge.snapshot();
@@ -141,7 +153,7 @@ describe('seedRealisticDemo', () => {
     expect(view.clock.status).toBe('COMPLETED');
   });
 
-  it('builds the bridge case with five PII types, two pending agent proposals and a live consistency conflict', async () => {
+  it('builds the bridge case with five PII types, two pending sample proposals and a live consistency conflict', async () => {
     const result = await seed();
     const key = keyOf(result, 'demo-bridge-inspection');
     const view = data(await run(getCaseBundle as Fn, { issueKey: key }));
@@ -155,10 +167,17 @@ describe('seedRealisticDemo', () => {
     const pending = view.redactions.filter((r: { humanDecision: string }) => r.humanDecision === 'PENDING');
     expect(pending).toHaveLength(2);
     expect(pending.map((r: any) => [r.source, r.proposedBy, r.exemptionCode, r.exactQuote])).toEqual([
-      ['ROVO_AGENT', 'rovo-agent', 'b(4)', 'unit price of $142,500 per span'],
-      ['ROVO_AGENT', 'rovo-agent', 'b(5)', "Engineer's preliminary view: retrofit may be deferred"]
+      ['SAMPLE_PROPOSAL', 'sample-data', 'b(4)', 'unit price of $142,500 per span'],
+      ['SAMPLE_PROPOSAL', 'sample-data', 'b(5)', "Engineer's preliminary view: retrofit may be deferred"]
     ]);
     const paragraphs = view.records[0].paragraphs;
+    // The live-review paragraph follows the summary, has no PII finding and no redaction of any kind.
+    const live = paragraphs.find((p: { text: string }) => p.text === DEMO_LIVE_REVIEW_PARAGRAPH);
+    expect(live.id).toBe(paragraphs[1].id);
+    expect(view.findings.filter((f: { paragraphId: string }) => f.paragraphId === live.id)).toEqual([]);
+    expect(view.redactions.filter((r: { paragraphId: string }) => r.paragraphId === live.id)).toEqual([]);
+    expect(DEMO_LIVE_REVIEW_PARAGRAPH).not.toContain(DEMO_RELEASED_SENTENCE);
+    expect(DEMO_LIVE_REVIEW_PARAGRAPH).not.toContain(DEMO_WITHHELD_FORMULA);
     for (const r of pending) expect(paragraphs.find((p: { id: string }) => p.id === r.paragraphId).text.slice(r.startOffset, r.endOffset)).toBe(r.exactQuote);
     expect(paragraphs.some((p: { text: string }) => p.text === DEMO_RELEASED_SENTENCE)).toBe(true);
     expect(view.conflicts.some((c: { type: string; status: string }) => c.type === 'CONSISTENCY_CONFLICT' && c.status === 'ACTIVE')).toBe(true);

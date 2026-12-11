@@ -54,7 +54,7 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     await expect(originalPane.locator('.prr-hl-pii').first()).toBeVisible();
     await expect(originalPane.locator('.prr-inline-chip-pii').first()).toContainText('[PII ·');
     await expect(originalPane.locator('.prr-hl-rovo').first()).toBeVisible();
-    await expect(originalPane.locator('.prr-inline-chip-rovo').first()).toContainText('[ROVO ·');
+    await expect(originalPane.locator('.prr-inline-chip-rovo').first()).toContainText('[Sample proposal (seeded) ·');
     await expect(originalPane.getByTestId('conflict-banner').first()).toBeVisible();
 
     // Distinct CSS border styles between PII (dotted) and Rovo (dashed)
@@ -86,13 +86,13 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     const originalPane = page.getByTestId('original-source-pane');
     const redactedPane = page.getByTestId('redacted-preview-pane');
 
-    // Convert SSN PII hit (412-55-8192) on P-02
-    const p2 = originalPane.locator('[data-paragraph-id="P-02"]');
+    // Convert SSN PII hit (412-55-8192) on P-03
+    const p2 = originalPane.locator('[data-paragraph-id="P-03"]');
     await p2.getByRole('button', { name: /Convert \(b\(6\)\)/i }).first().click();
     await p2.getByRole('button', { name: /Confirm & Uphold Redaction/i }).click();
 
-    // Uphold Rovo b(4) proposal on P-07
-    const p7 = originalPane.locator('[data-paragraph-id="P-07"]');
+    // Uphold sample b(4) proposal on P-08
+    const p7 = originalPane.locator('[data-paragraph-id="P-08"]');
     await p7.getByRole('button', { name: /^Uphold$/i }).click();
 
     // Verify black bars rendered in live redacted preview
@@ -186,11 +186,11 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     await expect(redactedPane.locator('[data-paragraph-id="P-01"]').getByTestId('black-bar')).toBeVisible();
     expect(await redactedPane.innerHTML()).not.toContain('Elm Creek bridge');
 
-    // 5) Convert SSN hit on P-02, then Undo / Reject and confirm PII hit reopens with count announcement
+    // 5) Convert SSN hit on P-03, then Undo / Reject and confirm PII hit reopens with count announcement
     const piiPill = page.getByRole('button', { name: /PII Radar Hits/i });
     await expect(piiPill).toContainText('(5)');
 
-    const p2 = originalPane.locator('[data-paragraph-id="P-02"]');
+    const p2 = originalPane.locator('[data-paragraph-id="P-03"]');
     await p2.getByRole('button', { name: /Convert \(b\(6\)\)/i }).first().click();
     await p2.getByRole('button', { name: /Confirm & Uphold Redaction/i }).click();
     await expect(piiPill).toContainText('(4)');
@@ -212,8 +212,8 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     const originalPane = page.getByTestId('original-source-pane');
     await expect(originalPane).toBeVisible({ timeout: 15_000 });
 
-    // 1) Consistency Conflict on P-06 -> Apply Precedent Exemption -> Uphold resolves conflict
-    const p6 = originalPane.locator('[data-paragraph-id="P-06"]');
+    // 1) Consistency Conflict on P-07 -> Apply Precedent Exemption -> Uphold resolves conflict
+    const p6 = originalPane.locator('[data-paragraph-id="P-07"]');
     await expect(p6.getByTestId('conflict-banner')).toContainText('Exemption Consistency Conflict', {
       timeout: 15_000
     });
@@ -221,8 +221,8 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     await p6.getByRole('button', { name: /Uphold Manual Redaction/i }).click();
     await expect(p6.getByTestId('conflict-banner')).toHaveCount(0);
 
-    // 2) Redact previously released sentence on P-05 -> triggers WAIVER_WARNING -> acknowledge with note >= 10 chars
-    const p5 = originalPane.locator('[data-paragraph-id="P-05"]');
+    // 2) Redact previously released sentence on P-06 -> triggers WAIVER_WARNING -> acknowledge with note >= 10 chars
+    const p5 = originalPane.locator('[data-paragraph-id="P-06"]');
     await p5.getByRole('button', { name: /Redact Quote/i }).click();
     const form = p5.getByTestId('manual-redaction-form');
     await form.locator('input[type="text"]').fill('The steel girder replacement schedule was approved by the Public Works Committee.');
@@ -235,16 +235,16 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     await p5.getByRole('button', { name: /Record Acknowledgment/i }).click();
     await expect(p5.getByTestId('conflict-banner')).toContainText('Acknowledged');
 
-    // 3) Precedent Conflicts tab Jump to P-05 -> scroll works and does not snap back on later filter changes
+    // 3) Precedent Conflicts tab Jump to P-06 -> scroll works and does not snap back on later filter changes
     await page.getByTestId('tab-precedent-conflicts').click();
-    const jumpBtn = page.locator('.prr-compliance-section').getByRole('button', { name: /Jump to P-05/i }).first();
+    const jumpBtn = page.locator('.prr-compliance-section').getByRole('button', { name: /Jump to P-06/i }).first();
     await expect(jumpBtn).toBeVisible();
     await jumpBtn.click();
-    await expect(originalPane.locator('[data-paragraph-id="P-05"]')).toHaveAttribute('data-focused', 'true');
+    await expect(originalPane.locator('[data-paragraph-id="P-06"]')).toHaveAttribute('data-focused', 'true');
 
-    // Scroll manually to top and toggle filter; ensure scroll does not snap back to P-05
+    // Scroll manually to top and toggle filter; ensure scroll does not snap back to P-06
     await page.getByRole('button', { name: /PII Radar Hits/i }).click();
-    await expect(originalPane.locator('[data-paragraph-id="P-02"]')).toHaveAttribute('data-focused', 'true');
+    await expect(originalPane.locator('[data-paragraph-id="P-03"]')).toHaveAttribute('data-focused', 'true');
 
     expect(monitors.pageErrors).toEqual([]);
     expect(monitors.consoleErrors).toEqual([]);
@@ -419,7 +419,7 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
 
     // KVS_REVISION_CONFLICT displays verbatim reload banner
     await page.goto('/?simulateConflict=true');
-    const p7 = page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-07"]');
+    const p7 = page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-08"]');
     await p7.getByRole('button', { name: /^Uphold$/i }).click();
     await expect(page.locator('[aria-live="polite"]')).toContainText(
       'This case changed since you loaded it. Reload the case and try again.'

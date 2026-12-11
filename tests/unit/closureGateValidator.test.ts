@@ -3,14 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../src/storage/kvsRepository', () => ({
   getCase: vi.fn(),
   loadCaseBundle: vi.fn(),
-  getOrCreateHashKey: vi.fn()
+  getOrCreateHashKey: vi.fn(),
+  recordGateSeen: vi.fn()
 }));
 vi.mock('../../src/domain/closureGate', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/domain/closureGate')>();
   return { ...actual, evaluateClosureGates: vi.fn(actual.evaluateClosureGates) };
 });
 
-import { getCase, getOrCreateHashKey, loadCaseBundle } from '../../src/storage/kvsRepository';
+import { getCase, getOrCreateHashKey, loadCaseBundle, recordGateSeen } from '../../src/storage/kvsRepository';
 import { evaluateClosureGates } from '../../src/domain/closureGate';
 import { BLOCKED_PREFIX, FAIL_CLOSED_MESSAGE, run } from '../../src/workflow/closureGateValidator';
 import { computeClockSnapshot } from '../../src/domain/clockEngine';
@@ -29,6 +30,7 @@ const KEY = 'PRR-7';
 const mGetCase = vi.mocked(getCase);
 const mLoad = vi.mocked(loadCaseBundle);
 const mHashKey = vi.mocked(getOrCreateHashKey);
+const mSeen = vi.mocked(recordGateSeen);
 
 function record(): ResponsiveRecord {
   const res = normalizeRecord({
@@ -142,6 +144,7 @@ function track(bundle: CaseBundle): void {
 beforeEach(() => {
   vi.resetAllMocks();
   mHashKey.mockResolvedValue(HASH_KEY);
+  mSeen.mockResolvedValue(true);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 
@@ -152,6 +155,33 @@ describe('closure gate workflow validator', () => {
     expect(mGetCase).toHaveBeenCalledWith('OPS-12');
     expect(mLoad).not.toHaveBeenCalled();
     expect(mHashKey).not.toHaveBeenCalled();
+    expect(mSeen).not.toHaveBeenCalled();
+  });
+
+  it('returns the untracked pass-through before any marker work, even when markers would fail', async () => {
+    mGetCase.mockResolvedValue(null);
+    mSeen.mockRejectedValue(new Error('would fail'));
+    expect(await run({ issue: { key: 'OPS-12' }, transition: { id: '31' } })).toEqual({ result: true });
+    expect(mSeen).not.toHaveBeenCalled();
+  });
+
+  it('records a gate-seen marker for the tracked case project with the transition id', async () => {
+    track(openBundle());
+    await run({ issue: { key: KEY }, transition: { id: 31 } });
+    expect(mSeen).toHaveBeenCalledTimes(1);
+    expect(mSeen.mock.calls[0]![0]).toBe('PRR');
+    expect(mSeen.mock.calls[0]![2]).toEqual({ transitionId: '31' });
+  });
+
+  it('never lets a marker failure change the result, and logs only the error name', async () => {
+    mSeen.mockRejectedValue(new Error('kvs marker secret detail'));
+    track(openBundle());
+    const blocked = await run({ issue: { key: KEY } });
+    expect(blocked.result).toBe(false);
+    expect(blocked.errorMessage!.slice(0, BLOCKED_PREFIX.length)).toBe(BLOCKED_PREFIX);
+    track(sealedBundle());
+    expect(await run({ issue: { key: KEY } })).toEqual({ result: true });
+    expect(vi.mocked(console.error).mock.calls.flat().join(' ')).not.toContain('secret detail');
   });
 
   it('passes a missing or invalid issue key without reading storage', async () => {

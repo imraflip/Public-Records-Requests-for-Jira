@@ -9,6 +9,7 @@ import type {
   ClockSnapshot,
   ClosureGateEvaluation,
   ExemptionCode,
+  GateAttachment,
   GateId,
   HoldInterval,
   PiiFinding,
@@ -37,6 +38,7 @@ import {
   deleteCaseCascade,
   getCase,
   getDemoIndex,
+  getGateAttachment,
   getOrCreateHashKey,
   listAllPrecedents,
   listCases,
@@ -45,7 +47,8 @@ import {
   putCase,
   putConflicts,
   putFindings,
-  putRedactions
+  putRedactions,
+  recordGateMissing
 } from '../storage/kvsRepository';
 import {
   IntegrationError,
@@ -107,7 +110,9 @@ export type ServiceErrorCode =
   | 'REDACTED_OUTPUT_LEAK'
   | 'CASE_NOT_SEALED'
   | 'PACKET_TOO_LARGE'
-  | 'RECEIPT_INTEGRITY_FAILED';
+  | 'RECEIPT_INTEGRITY_FAILED'
+  | 'WORKFLOW_CHANGED'
+  | 'GATE_ATTACH_REFUSED';
 
 export class ServiceError extends Error {
   readonly code: ServiceErrorCode;
@@ -255,6 +260,8 @@ export function requireProjectKey(actor: ActorContext): string {
 export const PERMISSION_BROWSE = 'BROWSE_PROJECTS';
 export const PERMISSION_EDIT = 'EDIT_ISSUES';
 export const PERMISSION_CREATE = 'CREATE_ISSUES';
+/** Global Jira administrator permission: only it may attach or remove the closure gate. */
+export const PERMISSION_ADMINISTER = 'ADMINISTER';
 
 function denied(): ServiceError {
   return new ServiceError('INSUFFICIENT_PERMISSION', 'You do not have the Jira permissions this action needs.');
@@ -310,6 +317,8 @@ export interface CaseView {
   clock: ClockSnapshot;
   gates: ClosureGateEvaluation;
   receipt: ReceiptView | null;
+  /** Whether the closure gate is known to run in this case's project. */
+  gateAttachment?: GateAttachment;
 }
 
 export type CaseBundleView = CaseView & { revision: number };
@@ -326,6 +335,10 @@ export interface CaseSummaryView {
   isDemo: boolean;
   /** Whether the caller may edit this issue (drives edit-only controls in compact views). */
   canEdit: boolean;
+  /** Whether the closure gate is known to run in this case's project. */
+  gateAttachment?: GateAttachment;
+  /** Whether the caller is a Jira administrator (may attach or remove the closure gate). */
+  canManageGate?: boolean;
 }
 
 export function todayFor(c: Pick<PrrCase, 'timeZone'>, nowIso: string): string {
@@ -390,10 +403,29 @@ export function buildSummaryView(bundle: CaseBundle, hashKey: string, nowIso: st
   };
 }
 
+export function projectKeyOfIssue(issueKey: string): string {
+  return issueKey.slice(0, issueKey.lastIndexOf('-'));
+}
+
+/** Marker reads never fail a view: an unreadable marker leaves the field out. */
+async function gateAttachmentOrUndefined(issueKey: string): Promise<GateAttachment | undefined> {
+  try {
+    return await getGateAttachment(projectKeyOfIssue(issueKey));
+  } catch (err) {
+    console.error('PRR gate marker read failed', err instanceof Error ? err.name : typeof err);
+    return undefined;
+  }
+}
+
+function withGate<T extends { gateAttachment?: GateAttachment }>(view: T, gate: GateAttachment | undefined): T {
+  if (gate !== undefined) view.gateAttachment = gate;
+  return view;
+}
+
 export async function freshCaseView(issueKey: string, hashKey: string, nowIso: string): Promise<CaseBundleView> {
-  const loaded = await loadCaseBundle(issueKey);
+  const [loaded, gate] = await Promise.all([loadCaseBundle(issueKey), gateAttachmentOrUndefined(issueKey)]);
   if (loaded === null) throw caseNotFound();
-  return buildCaseView(loaded.bundle, hashKey, nowIso);
+  return withGate(buildCaseView(loaded.bundle, hashKey, nowIso), gate);
 }
 
 // ---------------------------------------------------------------------------
@@ -751,7 +783,7 @@ function issueNumber(issueKey: string): number {
 export interface WorkspaceBootstrap {
   projectKey: string | null;
   currentUser: { accountId: string; displayName: string | null; timeZone: string | null };
-  permissions: { canEdit: boolean; canCreate: boolean };
+  permissions: { canEdit: boolean; canCreate: boolean; canManageGate: boolean };
   confluence: ConfluenceAvailability;
   cases: CaseSummaryView[];
   demo: { seeded: boolean; entries: Array<{ demoSeedId: string; issueKey: string }> };
@@ -784,12 +816,14 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
   const projectKey = actor.projectKey;
   let canEdit = false;
   let canCreate = false;
+  let canManageGate = false;
   if (projectKey !== null) {
     requireProjectKey(actor);
-    const perms = await getMyPermissions({ projectKey }, [PERMISSION_BROWSE, PERMISSION_EDIT, PERMISSION_CREATE]);
+    const perms = await getMyPermissions({ projectKey }, [PERMISSION_BROWSE, PERMISSION_EDIT, PERMISSION_CREATE, PERMISSION_ADMINISTER]);
     if (perms[PERMISSION_BROWSE] !== true) throw denied();
     canEdit = perms[PERMISSION_EDIT] === true;
     canCreate = perms[PERMISSION_CREATE] === true;
+    canManageGate = perms[PERMISSION_ADMINISTER] === true;
   }
 
   const loadTrackedCases = async (): Promise<CaseSummaryView[]> => {
@@ -799,11 +833,15 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
       .filter((c) => c.issueKey.slice(0, prefix.length) === prefix)
       .sort((a, b) => issueNumber(a.issueKey) - issueNumber(b.issueKey) || (a.issueKey < b.issueKey ? -1 : a.issueKey > b.issueKey ? 1 : 0));
     if (tracked.length === 0) return [];
-    const hashKey = await getOrCreateHashKey();
+    const [hashKey, gate] = await Promise.all([getOrCreateHashKey(), gateAttachmentOrUndefined(tracked[0]!.issueKey)]);
     const bundles = await mapWithConcurrency(tracked, BOOTSTRAP_BUNDLE_CONCURRENCY, (c) => loadCaseBundle(c.issueKey));
     const views: CaseSummaryView[] = [];
     for (const loaded of bundles) {
-      if (loaded !== null) views.push(buildSummaryView(loaded.bundle, hashKey, actor.nowIso, canEdit));
+      if (loaded !== null) {
+        const view = withGate(buildSummaryView(loaded.bundle, hashKey, actor.nowIso, canEdit), gate);
+        view.canManageGate = canManageGate;
+        views.push(view);
+      }
     }
     return views;
   };
@@ -818,7 +856,7 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
   return {
     projectKey,
     currentUser: { accountId: actor.accountId, displayName: profile.displayName, timeZone: profile.timeZone },
-    permissions: { canEdit, canCreate },
+    permissions: { canEdit, canCreate, canManageGate },
     confluence,
     cases,
     demo: { seeded: entries.length > 0, entries }
@@ -848,18 +886,18 @@ export async function resolveUserDisplayNames(_actor: ActorContext, raw: unknown
 export async function getCaseBundle(actor: ActorContext, raw: unknown): Promise<CaseBundleView> {
   const issueKey = issueKeyField(payloadObject(raw));
   await authorizeIssue(issueKey, 'SENSITIVE');
-  const loaded = await loadCaseBundle(issueKey);
-  if (loaded === null) throw caseNotFound();
-  return buildCaseView(loaded.bundle, await getOrCreateHashKey(), actor.nowIso);
+  return freshCaseView(issueKey, await getOrCreateHashKey(), actor.nowIso);
 }
 
 export async function getCaseSummary(actor: ActorContext, raw: unknown): Promise<CaseSummaryView | { tracked: false }> {
   const issueKey = issueKeyField(payloadObject(raw));
-  const perms = await getMyPermissions({ issueKey }, [PERMISSION_BROWSE, PERMISSION_EDIT]);
+  const perms = await getMyPermissions({ issueKey }, [PERMISSION_BROWSE, PERMISSION_EDIT, PERMISSION_ADMINISTER]);
   if (perms[PERMISSION_BROWSE] !== true) throw denied();
-  const loaded = await loadCaseBundle(issueKey);
+  const [loaded, gate] = await Promise.all([loadCaseBundle(issueKey), gateAttachmentOrUndefined(issueKey)]);
   if (loaded === null) return { tracked: false };
-  return buildSummaryView(loaded.bundle, await getOrCreateHashKey(), actor.nowIso, perms[PERMISSION_EDIT] === true);
+  const view = withGate(buildSummaryView(loaded.bundle, await getOrCreateHashKey(), actor.nowIso, perms[PERMISSION_EDIT] === true), gate);
+  view.canManageGate = perms[PERMISSION_ADMINISTER] === true;
+  return view;
 }
 
 export async function simulateClosureGate(_actor: ActorContext, raw: unknown): Promise<ClosureGateEvaluation> {
@@ -1309,7 +1347,7 @@ export async function listIssueTransitions(_actor: ActorContext, raw: unknown): 
 export async function executeIssueTransition(
   actor: ActorContext,
   raw: unknown
-): Promise<{ executed: true; caseStatus: CaseStatus | null }> {
+): Promise<{ executed: true; caseStatus: CaseStatus | null; gateAttachment?: GateAttachment }> {
   const p = payloadObject(raw);
   const issueKey = issueKeyField(p);
   const transitionId = patternField(p, 'transitionId', TRANSITION_ID_PATTERN);
@@ -1327,7 +1365,35 @@ export async function executeIssueTransition(
       caseStatus = null;
     }
   }
-  return { executed: true, caseStatus };
+  const gate = await detectGateBypassSafely(issueKey, actor.nowIso);
+  return gate === undefined ? { executed: true, caseStatus } : { executed: true, caseStatus, gateAttachment: gate };
+}
+
+/**
+ * After Jira moved a tracked case's issue: if it now sits in the done status
+ * category although the closure gates block it, the validator cannot be
+ * attached to that transition, so the project gets a gate-missing marker.
+ * Returns the project's gate attachment, or null for an untracked issue.
+ */
+export async function detectGateBypass(issueKey: string, nowIso: string): Promise<GateAttachment | null> {
+  const loaded = await loadCaseBundle(issueKey);
+  if (loaded === null) return null;
+  const projectKey = projectKeyOfIssue(issueKey);
+  if ((await getIssueStatusCategory(issueKey)) === 'done' && !evaluateClosureGates(loaded.bundle, await getOrCreateHashKey()).passed) {
+    await recordGateMissing(projectKey, { detectedAt: nowIso, issueKey });
+    return 'MISSING';
+  }
+  return getGateAttachment(projectKey);
+}
+
+/** The transition already happened: detection problems are logged and never surface as a failure. */
+export async function detectGateBypassSafely(issueKey: string, nowIso: string): Promise<GateAttachment | undefined> {
+  try {
+    return (await detectGateBypass(issueKey, nowIso)) ?? undefined;
+  } catch (err) {
+    console.error('PRR gate bypass check failed', err instanceof Error ? err.name : typeof err);
+    return undefined;
+  }
 }
 
 /**

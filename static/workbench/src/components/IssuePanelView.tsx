@@ -24,6 +24,7 @@ import {
   formatStatusLabel,
   statusLozengeClass
 } from './LedgerHeader';
+import { AI_DISCLAIMER } from '../utils/proposalLabels';
 
 export interface IssuePanelViewProps {
   hostContext: HostContext;
@@ -301,6 +302,11 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
               onGatesUpdated={handleGatesUpdated}
               onAnnounce={announce}
               onTransitionExecuted={() => loadSummary()}
+              gateAttachment={summary.gateAttachment}
+              canManageGate={summary.canManageGate === true}
+              onGateAttachmentChanged={(gateAttachment) =>
+                setSummary((prev) => (prev && prev.tracked ? { ...prev, gateAttachment } : prev))
+              }
             />
             {summary.sealed ? (
               <ReceiptVerifier
@@ -325,16 +331,22 @@ export function IssuePanelView({ hostContext }: IssuePanelViewProps): React.Reac
             </button>
 
             {rovoAvailable ? (
-              <button
-                type="button"
-                className="prr-btn"
-                data-testid="issue-panel-rovo-btn"
-                disabled={busy}
-                onClick={() => void handleOpenRovo()}
-              >
-                <PrrIcon name="ai-agent" label="Public Records Officer" />
-                Review with Public Records Officer
-              </button>
+              <span className="prr-ask-group">
+                <button
+                  type="button"
+                  className="prr-btn"
+                  data-testid="issue-panel-rovo-btn"
+                  disabled={busy}
+                  aria-describedby="prr-issue-ask-disclaimer"
+                  onClick={() => void handleOpenRovo()}
+                >
+                  <PrrIcon name="ai-agent" label="Public Records Officer" />
+                  Review with Public Records Officer
+                </button>
+                <span id="prr-issue-ask-disclaimer" className="prr-ask-disclaimer" data-testid="ai-disclaimer-issue-panel">
+                  {AI_DISCLAIMER}
+                </span>
+              </span>
             ) : null}
           </div>
         </section>

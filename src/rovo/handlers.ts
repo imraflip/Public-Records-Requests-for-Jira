@@ -891,6 +891,9 @@ export async function handleProposeRedaction(actor: RovoActorContext, raw: unkno
 }
 
 // ---------------------------------------------------------------------------
+/** Closing line of every AI-produced draft: the agent supports a decision, a person makes it. */
+export const AI_DISCLAIMER = 'Decision support, not legal advice. A person approves every redaction.';
+
 // 5. prr-draft-requester-response (SENSITIVE tier, strictly read-only)
 // ---------------------------------------------------------------------------
 
@@ -1016,7 +1019,9 @@ export async function handleDraftRequesterResponse(actor: RovoActorContext, raw:
 
   lines.push(
     '',
-    'Notice: This draft was generated read-only for officer review and has not been finalized, published, or transmitted.'
+    'Notice: This draft was generated read-only for officer review and has not been finalized, published, or transmitted.',
+    '',
+    AI_DISCLAIMER
   );
 
   return {
@@ -1040,7 +1045,8 @@ export async function handleDraftRequesterResponse(actor: RovoActorContext, raw:
       blockingGates,
       gatesPassed: gates.passed,
       preReleasePassed: gates.preReleasePassed,
-      draftLetterText: lines.join('\n')
+      draftLetterText: lines.join('\n'),
+      disclaimer: AI_DISCLAIMER
     }
   };
 }

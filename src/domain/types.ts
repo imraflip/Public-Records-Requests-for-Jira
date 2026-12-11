@@ -125,7 +125,8 @@ export interface PiiFinding {
 // Redactions
 // ---------------------------------------------------------------------------
 
-export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT';
+/** SAMPLE_PROPOSAL marks seeded demo proposals; only the agent's own propose action creates ROVO_AGENT. */
+export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT' | 'SAMPLE_PROPOSAL';
 export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED' | 'SUPERSEDED';
 
 export interface RedactionItem {
@@ -406,6 +407,22 @@ export interface DemoIndex {
   seededAt: string;
   entries: Array<{ demoSeedId: string; issueKey: string }>;
 }
+
+/** Written by the workflow validator when it runs for a tracked case, or by the attach action. Per project. */
+export interface GateSeenMarker {
+  lastSeenAt: string;
+  transitionId?: string;
+  attachedByApp?: boolean;
+}
+
+/** Written when Jira let a tracked case reach a done status although the closure gates block it. Per project. */
+export interface GateMissingMarker {
+  detectedAt: string;
+  issueKey: string;
+}
+
+/** SEEN: the validator ran here. NOT_SEEN: no evidence yet. MISSING: Jira closed a blocked case. */
+export type GateAttachment = 'SEEN' | 'NOT_SEEN' | 'MISSING';
 
 // ---------------------------------------------------------------------------
 // Errors

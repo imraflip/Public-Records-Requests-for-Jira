@@ -7,6 +7,9 @@ import { kvs, WhereConditions } from '@forge/kvs';
 import type {
   CaseBundle,
   DemoIndex,
+  GateAttachment,
+  GateMissingMarker,
+  GateSeenMarker,
   PiiFinding,
   PrecedentConflict,
   PrecedentEntry,
@@ -33,6 +36,7 @@ export const DEFAULT_MAX_PAGES = 100;
 
 const FORGE_KEY_PATTERN = /^(?!\s+$)[a-zA-Z0-9:._\s#-]+$/;
 const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]+-\d+$/;
+const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9_]+$/;
 const ID_SEGMENT_PATTERN = /^[a-z0-9-]{1,128}$/;
 const FINGERPRINT_PATTERN = /^[0-9a-f]{32}$/;
 
@@ -49,6 +53,12 @@ export function assertValidKey(key: string): void {
 export function assertValidIssueKey(issueKey: string): void {
   if (typeof issueKey !== 'string' || !ISSUE_KEY_PATTERN.test(issueKey)) {
     throw new DomainError('INVALID_KVS_KEY', 'Issue key is not valid', { issueKey: String(issueKey).slice(0, 64) });
+  }
+}
+
+export function assertValidProjectKey(projectKey: string): void {
+  if (typeof projectKey !== 'string' || !PROJECT_KEY_PATTERN.test(projectKey)) {
+    throw new DomainError('INVALID_KVS_KEY', 'Project key is not valid', { projectKey: String(projectKey).slice(0, 64) });
   }
 }
 
@@ -102,6 +112,14 @@ export const prrKeys = Object.freeze({
     return checked(`prr:receipt:${issueKey}`);
   },
   demoIndex: (): string => 'prr:demo:index',
+  gateSeen: (projectKey: string): string => {
+    assertValidProjectKey(projectKey);
+    return checked(`prr:gate-seen:${projectKey}`);
+  },
+  gateMissing: (projectKey: string): string => {
+    assertValidProjectKey(projectKey);
+    return checked(`prr:gate-missing:${projectKey}`);
+  },
   /** Secret Store key (kvs.getSecret / kvs.setSecret only). */
   hashKeySecret: (): string => 'prr:secret:hash-key',
   casePrefix: (): string => 'prr:case:',
@@ -472,6 +490,69 @@ export async function commitSeal(input: {
   }
   await kvs.transact().set(caseKey, sealedCase).set(receiptKey, receipt).execute();
   return sealedCase;
+}
+
+// ---------------------------------------------------------------------------
+// Closure gate attachment markers (per project; reset and untrack leave them alone)
+// ---------------------------------------------------------------------------
+
+/** A validator run refreshes the seen marker at most once per this window. */
+export const GATE_SEEN_THROTTLE_MS = 24 * 60 * 60 * 1000;
+
+export interface GateMarkers {
+  seen: GateSeenMarker | null;
+  missing: GateMissingMarker | null;
+}
+
+export async function getGateMarkers(projectKey: string): Promise<GateMarkers> {
+  const [seen, missing] = await Promise.all([
+    kvs.get<GateSeenMarker>(prrKeys.gateSeen(projectKey)),
+    kvs.get<GateMissingMarker>(prrKeys.gateMissing(projectKey))
+  ]);
+  return { seen: seen ?? null, missing: missing ?? null };
+}
+
+/** MISSING wins: a seen marker older than a detected bypass no longer proves the gate is attached. */
+export function gateAttachmentOf(markers: GateMarkers): GateAttachment {
+  if (markers.missing !== null) return 'MISSING';
+  return markers.seen !== null ? 'SEEN' : 'NOT_SEEN';
+}
+
+export async function getGateAttachment(projectKey: string): Promise<GateAttachment> {
+  return gateAttachmentOf(await getGateMarkers(projectKey));
+}
+
+/**
+ * Records that the gate ran (or was attached) in a project and clears any
+ * missing marker. Unless forced, a seen marker younger than the throttle window
+ * is kept as is, so the validator writes at most once a day per project.
+ * Returns whether anything was written.
+ */
+export async function recordGateSeen(
+  projectKey: string,
+  nowIso: string,
+  options: { transitionId?: string; attachedByApp?: boolean; force?: boolean } = {}
+): Promise<boolean> {
+  const markers = await getGateMarkers(projectKey);
+  const lastSeenMs = markers.seen === null ? Number.NaN : Date.parse(markers.seen.lastSeenAt);
+  const fresh = Number.isFinite(lastSeenMs) && Date.parse(nowIso) - lastSeenMs < GATE_SEEN_THROTTLE_MS && Date.parse(nowIso) >= lastSeenMs;
+  if (options.force !== true && fresh && markers.missing === null) return false;
+  const marker: GateSeenMarker = { lastSeenAt: nowIso };
+  if (options.transitionId !== undefined) marker.transitionId = options.transitionId;
+  const attachedByApp = options.attachedByApp ?? markers.seen?.attachedByApp;
+  if (attachedByApp === true) marker.attachedByApp = true;
+  await kvs.set(prrKeys.gateSeen(projectKey), marker);
+  if (markers.missing !== null) await kvs.delete(prrKeys.gateMissing(projectKey));
+  return true;
+}
+
+export async function recordGateMissing(projectKey: string, marker: GateMissingMarker): Promise<void> {
+  await kvs.set(prrKeys.gateMissing(projectKey), marker);
+}
+
+/** After the app removes its validator, the project is back to having no evidence of the gate. */
+export async function clearGateSeen(projectKey: string): Promise<void> {
+  await kvs.delete(prrKeys.gateSeen(projectKey));
 }
 
 // ---------------------------------------------------------------------------

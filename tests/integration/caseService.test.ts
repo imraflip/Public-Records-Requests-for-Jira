@@ -267,11 +267,11 @@ describe('permission tiers', () => {
     });
     forge.site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: false, CREATE_ISSUES: false };
     const viewerBoot = data(await run(getWorkspaceBootstrap as Fn, {}));
-    expect(viewerBoot.permissions).toEqual({ canEdit: false, canCreate: false });
+    expect(viewerBoot.permissions).toEqual({ canEdit: false, canCreate: false, canManageGate: false });
     forge.site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true };
     const none = data(await run(getWorkspaceBootstrap as Fn, {}, actor({ projectKey: null })));
     expect(none.cases).toEqual([]);
-    expect(none.permissions).toEqual({ canEdit: false, canCreate: false });
+    expect(none.permissions).toEqual({ canEdit: false, canCreate: false, canManageGate: false });
     forge.site.permissions.BROWSE_PROJECTS = false;
     expect(await run(getWorkspaceBootstrap as Fn, {})).toMatchObject({ ok: false, errorCode: 'INSUFFICIENT_PERMISSION' });
   });
@@ -289,7 +289,7 @@ describe('permission tiers', () => {
   it('getCaseBundle returns the view without receipt internals', async () => {
     const { view } = await caseWithRecord();
     const bundle = data(await run(getCaseBundle as Fn, { issueKey: KEY }));
-    expect(Object.keys(bundle).sort()).toEqual(['case', 'clock', 'conflicts', 'findings', 'gates', 'receipt', 'records', 'redactions', 'revision']);
+    expect(Object.keys(bundle).sort()).toEqual(['case', 'clock', 'conflicts', 'findings', 'gateAttachment', 'gates', 'receipt', 'records', 'redactions', 'revision']);
     expect(bundle.revision).toBe(view.revision);
     expect(bundle.receipt).toBeNull();
   });
@@ -862,7 +862,7 @@ describe('status transitions', () => {
   it('passes Jira transitions through for editors', async () => {
     await newCase();
     expect(data(await run(listIssueTransitions as Fn, { issueKey: KEY }))).toEqual({ transitions: [{ id: '21', name: 'Start review', toStatusName: 'In Review' }] });
-    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' }))).toEqual({ executed: true, caseStatus: 'INTAKE' });
+    expect(data(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' }))).toEqual({ executed: true, caseStatus: 'INTAKE', gateAttachment: 'NOT_SEEN' });
     forge.site.transitionReply = { status: 400, body: { errorMessages: ['Blocked by validator'] } };
     expect(await run(executeIssueTransition as Fn, { issueKey: KEY, transitionId: '21' })).toMatchObject({
       ok: false,

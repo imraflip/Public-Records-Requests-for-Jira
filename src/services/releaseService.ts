@@ -7,6 +7,7 @@
  * is checked against every upheld quote before it leaves this module.
  */
 import type {
+  GateAttachment,
   CaseBundle,
   CaseStatus,
   ClosureGateEvaluation,
@@ -49,6 +50,7 @@ import {
   ServiceError,
   authorizeIssue,
   caseNotFound,
+  detectGateBypassSafely,
   computeCaseClock,
   freshCaseView,
   invalidPayload,
@@ -462,10 +464,14 @@ export async function getReleasePacket(_actor: ActorContext, raw: unknown): Prom
   return { fileName: `PRR-${issueKey}-Release-Packet.html`, html: built.packetHtml, sha256: state.receipt.sha256, byteLength };
 }
 
-export async function syncCaseClosure(actor: ActorContext, raw: unknown): Promise<{ status: CaseStatus; changed: boolean }> {
+export async function syncCaseClosure(
+  actor: ActorContext,
+  raw: unknown
+): Promise<{ status: CaseStatus; changed: boolean; gateAttachment?: GateAttachment }> {
   const issueKey = issueKeyField(payloadObject(raw));
   await authorizeIssue(issueKey, 'SENSITIVE');
   const result = await syncReleasedClosure(issueKey, actor.nowIso);
   if (result === null) throw caseNotFound();
-  return result;
+  const gate = await detectGateBypassSafely(issueKey, actor.nowIso);
+  return gate === undefined ? result : { ...result, gateAttachment: gate };
 }

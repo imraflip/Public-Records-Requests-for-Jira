@@ -19,6 +19,7 @@ import {
   computeUpheldSpans
 } from '../utils/redactionProjection';
 import { PrrIcon } from './Icons';
+import { AI_DISCLAIMER, isSampleProposal, pendingChipLabel, pendingProposalLabel } from '../utils/proposalLabels';
 
 export interface NonVerbatimFeedback {
   paragraphId: string;
@@ -328,6 +329,14 @@ export function OriginalSourcePane({
             {record.custodianLabel ? <span>Custodian: {record.custodianLabel}</span> : null}
             <span className="prr-mono">{record.byteLength.toLocaleString()} bytes</span>
           </div>
+          {recordRedactions.some(
+            (r) => r.humanDecision === 'PENDING' && (r.source === 'ROVO_AGENT' || r.source === 'SAMPLE_PROPOSAL')
+          ) ? (
+            <p className="prr-ai-disclaimer" data-testid="ai-disclaimer-original">
+              <PrrIcon name="information" label="" />
+              {AI_DISCLAIMER}
+            </p>
+          ) : null}
           <div className="prr-field-hint" data-testid="pii-manual-names-hint">
             PII Radar scans structured identifiers (SSN, payment card, email, phone, street address,
             account number). Personal names require manual review.
@@ -447,8 +456,8 @@ export function OriginalSourcePane({
                           <span key={idx} className="prr-hl-rovo">
                             {seg.text}
                             <span className="prr-inline-chip prr-inline-chip-rovo">
-                              <PrrIcon name="ai-agent" label="" />
-                              [ROVO · {seg.redaction.exemptionCode}]
+                              <PrrIcon name={isSampleProposal(seg.redaction.source) ? 'file' : 'ai-agent'} label="" />
+                              [{pendingChipLabel(seg.redaction.source)} · {seg.redaction.exemptionCode}]
                             </span>
                           </span>
                         );
@@ -1024,9 +1033,16 @@ export function OriginalSourcePane({
                           <div key={prop.id} className="prr-item-row prr-item-row-rovo">
                             <div className="prr-item-row-head">
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                                <PrrIcon name="ai-agent" label="Public Records Officer" />
-                                <span className="prr-lozenge prr-lozenge-discovery prr-mono">
-                                  ROVO PROPOSAL · {prop.exemptionCode}
+                                {isSampleProposal(prop.source) ? (
+                                  <PrrIcon name="file" label="Sample data" />
+                                ) : (
+                                  <PrrIcon name="ai-agent" label="Public Records Officer" />
+                                )}
+                                <span
+                                  className="prr-lozenge prr-lozenge-discovery prr-mono"
+                                  data-testid="proposal-source-pill"
+                                >
+                                  {pendingProposalLabel(prop.source)} · {prop.exemptionCode}
                                 </span>
                                 <strong>{getExemptionTitle(prop.exemptionCode)}</strong>
                               </div>

@@ -8,7 +8,8 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { prrApi } from '../api/bridgeClient';
-import type { ClosureGateEvaluation, ExecuteTransitionResult, IssueTransition } from '../types/contracts';
+import type { ClosureGateEvaluation, ExecuteTransitionResult, GateAttachment, IssueTransition } from '../types/contracts';
+import { GateAttachmentNotice } from './GateAttachmentNotice';
 import { PrrIcon } from './Icons';
 
 export type AnnounceTone = 'success' | 'info' | 'warning' | 'danger';
@@ -23,6 +24,11 @@ export interface ClosureGatePanelProps {
   onGatesUpdated: (gates: ClosureGateEvaluation) => void;
   onAnnounce: (text: string, tone: AnnounceTone) => void;
   onTransitionExecuted?: (result: ExecuteTransitionResult) => void | Promise<void>;
+  /** Whether Jira is known to run the gate in this project; absent means unknown (no notice). */
+  gateAttachment?: GateAttachment;
+  /** Jira administrators see the attach and remove actions. */
+  canManageGate?: boolean;
+  onGateAttachmentChanged?: (gate: GateAttachment) => void;
 }
 
 const GATE_LABELS: Record<string, string> = {
@@ -51,8 +57,19 @@ function ClosureGatePanelBody({
   busy = false,
   onGatesUpdated,
   onAnnounce,
-  onTransitionExecuted
+  onTransitionExecuted,
+  gateAttachment,
+  canManageGate = false,
+  onGateAttachmentChanged
 }: ClosureGatePanelProps): React.ReactElement {
+  const [gate, setGate] = useState<GateAttachment | undefined>(gateAttachment);
+  useEffect(() => {
+    setGate(gateAttachment);
+  }, [gateAttachment]);
+  const updateGate = (next: GateAttachment): void => {
+    setGate(next);
+    onGateAttachmentChanged?.(next);
+  };
   const [simulating, setSimulating] = useState(false);
   const [transitions, setTransitions] = useState<IssueTransition[] | null>(null);
   const [selectedTransition, setSelectedTransition] = useState('');
@@ -146,6 +163,7 @@ function ClosureGatePanelBody({
     }
     setTransitions(null);
     setSelectedTransition('');
+    if (res.data.gateAttachment !== undefined) updateGate(res.data.gateAttachment);
     onAnnounce(
       `Jira moved ${issueKey} through “${target.name}” to ${target.toStatusName || 'the next status'}.` +
         (res.data.caseStatus === 'CLOSED' ? ' The released case is now closed.' : ''),
@@ -178,6 +196,24 @@ function ClosureGatePanelBody({
           {simulating ? 'Simulating…' : 'Run Simulation'}
         </button>
       </div>
+
+      {gate !== undefined ? (
+        <GateAttachmentNotice
+          issueKey={issueKey}
+          gateAttachment={gate}
+          canManageGate={canManageGate}
+          compact={compact}
+          disabled={working}
+          onGateAttachmentChanged={updateGate}
+          onAnnounce={onAnnounce}
+        />
+      ) : null}
+
+      {gate === 'NOT_SEEN' || gate === 'MISSING' ? (
+        <strong className="prr-gate-sim-heading" data-testid="gate-sim-heading">
+          What Jira will enforce once the gate is attached
+        </strong>
+      ) : null}
 
       <ul className="prr-gate-list prr-gate-list-plain" aria-labelledby={`${idPrefix}-heading`}>
         {gates.gates.map((gate, idx) => (

@@ -4,9 +4,11 @@
  * Untracked issues pass immediately. Tracked cases pass only when all six
  * closure gates pass; otherwise the transition is blocked with the failing
  * gate reasons. Storage failures block the transition (fail closed). The
- * validator reads storage only: no product calls and no writes.
+ * validator makes no product calls. Its only write is a small per-project marker
+ * recording that the gate ran for a tracked case (at most once a day); a marker
+ * failure is logged and never changes the result.
  */
-import { getCase, getOrCreateHashKey, loadCaseBundle } from '../storage/kvsRepository';
+import { getCase, getOrCreateHashKey, loadCaseBundle, recordGateSeen } from '../storage/kvsRepository';
 import { evaluateClosureGates } from '../domain/closureGate';
 import type { PrrCase } from '../domain/types';
 
@@ -29,6 +31,26 @@ function issueKeyOf(event: unknown): string | null {
   return typeof key === 'string' && ISSUE_KEY_PATTERN.test(key) ? key : null;
 }
 
+const TRANSITION_ID_PATTERN = /^\d{1,10}$/;
+
+function transitionIdOf(event: unknown): string | undefined {
+  if (typeof event !== 'object' || event === null) return undefined;
+  const transition = (event as { transition?: unknown }).transition;
+  if (typeof transition !== 'object' || transition === null) return undefined;
+  const id = (transition as { id?: unknown }).id;
+  const text = typeof id === 'number' ? String(id) : id;
+  return typeof text === 'string' && TRANSITION_ID_PATTERN.test(text) ? text : undefined;
+}
+
+async function markGateSeen(issueKey: string, event: unknown): Promise<void> {
+  try {
+    const transitionId = transitionIdOf(event);
+    await recordGateSeen(issueKey.slice(0, issueKey.lastIndexOf('-')), new Date().toISOString(), transitionId === undefined ? {} : { transitionId });
+  } catch (err) {
+    console.error('PRR closure gate marker write failed', err instanceof Error ? err.name : typeof err);
+  }
+}
+
 function failClosed(err: unknown): ValidatorResult {
   console.error('PRR closure gate validator failure', err instanceof Error ? err.name : typeof err);
   return { result: false, errorMessage: FAIL_CLOSED_MESSAGE };
@@ -45,6 +67,8 @@ export async function run(event: unknown): Promise<ValidatorResult> {
     return failClosed(err);
   }
   if (tracked === null) return { result: true };
+
+  await markGateSeen(issueKey, event);
 
   try {
     const loaded = await loadCaseBundle(issueKey);

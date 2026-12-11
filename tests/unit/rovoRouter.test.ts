@@ -301,7 +301,7 @@ describe('prr-read-record-paragraphs', () => {
     if (!page1.ok) return;
     expect(page1.data.contentTrust).toBe('UNTRUSTED_RECORD_TEXT');
     expect(typeof page1.data.securityNotice).toBe('string');
-    expect(page1.data.totalParagraphs).toBe(8);
+    expect(page1.data.totalParagraphs).toBe(9);
     expect(page1.data.returnedRange).toEqual({ startIndex: 0, endIndex: 3, count: 3 });
     expect(page1.data.hasMore).toBe(true);
     const paragraphs = page1.data.paragraphs as Array<{ id: string }>;
@@ -314,7 +314,7 @@ describe('prr-read-record-paragraphs', () => {
     expect(page2.ok).toBe(true);
     if (!page2.ok) return;
     expect(page2.data.hasMore).toBe(false);
-    expect((page2.data.paragraphs as Array<{ id: string }>).map((p) => p.id)).toEqual(['P-07', 'P-08']);
+    expect((page2.data.paragraphs as Array<{ id: string }>).map((p) => p.id)).toEqual(['P-07', 'P-08', 'P-09']);
   });
 });
 
@@ -323,14 +323,14 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
     const { bridgeKey } = await seedDemoCases();
     const loaded = await loadCaseBundle(bridgeKey);
     const record = loaded!.bundle.records[0]!;
-    const p02 = record.paragraphs.find((p) => p.id === 'P-02')!;
+    const pSsn = record.paragraphs.find((p) => p.id === 'P-03')!;
     const writesBefore = forge.kvsCalls.writes.length;
 
     const nonVerbatim = await rovoHandler(
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: 'Lead inspector Jane Miller SSN 412-55-8192',
         exemptionCode: 'b(6)',
         rationale: 'Personal privacy identifier whose release invades personal privacy.'
@@ -341,8 +341,8 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       ok: false,
       errorCode: 'NON_VERBATIM_QUOTE',
       message: expect.any(String),
-      paragraphId: 'P-02',
-      targetParagraphText: p02.text,
+      paragraphId: 'P-03',
+      targetParagraphText: pSsn.text,
       validExemptionCodes: [...VALID_EXEMPTION_CODES]
     });
 
@@ -350,7 +350,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: '   \u200B  ',
         exemptionCode: 'b(6)',
         rationale: 'Personal privacy identifier whose release invades personal privacy.'
@@ -360,8 +360,8 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
     expect(emptyQuote).toMatchObject({
       ok: false,
       errorCode: 'EMPTY_QUOTE',
-      paragraphId: 'P-02',
-      targetParagraphText: p02.text,
+      paragraphId: 'P-03',
+      targetParagraphText: pSsn.text,
       validExemptionCodes: [...VALID_EXEMPTION_CODES]
     });
 
@@ -372,14 +372,14 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
     const { bridgeKey } = await seedDemoCases();
     const loaded = await loadCaseBundle(bridgeKey);
     const record = loaded!.bundle.records[0]!;
-    const p02 = record.paragraphs.find((p) => p.id === 'P-02')!;
+    const pSsn = record.paragraphs.find((p) => p.id === 'P-03')!;
     const writesBefore = forge.kvsCalls.writes.length;
 
     const badCode = await rovoHandler(
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: '412-55-8192',
         exemptionCode: 'b(99)',
         rationale: 'Personal privacy identifier whose release invades personal privacy.'
@@ -389,8 +389,8 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
     expect(badCode).toMatchObject({
       ok: false,
       errorCode: 'INVALID_EXEMPTION_CODE',
-      paragraphId: 'P-02',
-      targetParagraphText: p02.text,
+      paragraphId: 'P-03',
+      targetParagraphText: pSsn.text,
       validExemptionCodes: [...VALID_EXEMPTION_CODES]
     });
 
@@ -416,7 +416,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: '412-55-8192',
         exemptionCode: 'b(6)',
         rationale: 'Personal SSN 412558192 belongs to the lead inspector and must be withheld.'
@@ -426,7 +426,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
     expect(leakyRationale).toMatchObject({
       ok: false,
       errorCode: 'RATIONALE_CONTAINS_QUOTE',
-      paragraphId: 'P-02',
+      paragraphId: 'P-03',
       exemptionCode: 'b(6)',
       guidance: expect.any(String)
     });
@@ -447,7 +447,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: '412\u200B-55\uFEFF-8192',
         exemptionCode: 'b(6)',
         rationale: 'Government-issued personal identifier protected from disclosure under personal privacy law.',
@@ -489,7 +489,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: '412-55-8192',
         exemptionCode: 'b(6)',
         rationale: 'Government-issued personal identifier protected from disclosure under personal privacy law.'
@@ -513,7 +513,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       issueKey: bridgeKey,
       expectedCaseRevision: initial!.revisions.case,
       recordId: record.recordId,
-      paragraphId: 'P-02',
+      paragraphId: 'P-03',
       exactQuote: '412-55-8192',
       exemptionCode: 'b(6)',
       rationale: 'Personal social security identifier withheld to prevent invasion of privacy.'
@@ -524,7 +524,7 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-02',
+        paragraphId: 'P-03',
         exactQuote: '412-55-8192',
         exemptionCode: 'STATE-PII',
         rationale: 'State privacy statute protects personal identification numbers from public release.'
@@ -699,6 +699,8 @@ describe('prr-draft-requester-response', () => {
     expect(serialized).not.toContain(hashKey);
     expect(serialized).not.toContain(DEMO_RELEASED_SENTENCE);
     expect(String(res.data.draftLetterText)).toContain('NON-BINDING DRAFT');
+    expect(String(res.data.draftLetterText).split('\n').at(-1)).toBe('Decision support, not legal advice. A person approves every redaction.');
+    expect(res.data.disclaimer).toBe('Decision support, not legal advice. A person approves every redaction.');
   });
 
   it('requires SENSITIVE (EDIT_ISSUES) permission', async () => {

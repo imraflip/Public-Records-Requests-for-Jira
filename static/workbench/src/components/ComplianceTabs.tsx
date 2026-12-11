@@ -3,6 +3,7 @@ import type {
   CaseBundleView,
   ClosureGateEvaluation,
   ExecuteTransitionResult,
+  GateAttachment,
   ExemptionCode,
   HumanDecision
 } from '../types/contracts';
@@ -14,6 +15,7 @@ import {
 import { checkClientQuoteLeak, collectSensitiveQuotes } from '../utils/redactionProjection';
 import { type AnnounceTone, ClosureGatePanel } from './ClosureGatePanel';
 import { PrrIcon } from './Icons';
+import { sourceDisplayName } from '../utils/proposalLabels';
 import { ReleaseDeliverablesPanel } from './ReleaseDeliverablesPanel';
 
 export type ComplianceTabId = 'vaughn' | 'conflicts' | 'clock' | 'gates' | 'release';
@@ -33,6 +35,8 @@ export interface ComplianceTabsProps {
   canEdit: boolean;
   onAnnounce: (text: string, tone: AnnounceTone) => void;
   onGatesUpdated: (gates: ClosureGateEvaluation) => void;
+  canManageGate?: boolean;
+  onGateAttachmentChanged?: (gate: GateAttachment) => void;
   onTransitionExecuted: (result: ExecuteTransitionResult) => Promise<void>;
   onRetryDelivery: () => void;
 }
@@ -60,6 +64,8 @@ export function ComplianceTabs({
   canEdit,
   onAnnounce,
   onGatesUpdated,
+  canManageGate = false,
+  onGateAttachmentChanged,
   onTransitionExecuted,
   onRetryDelivery
 }: ComplianceTabsProps): React.ReactElement {
@@ -306,7 +312,7 @@ export function ComplianceTabs({
                         ) : null}
                       </td>
                       <td>
-                        <span className="prr-case-subtitle">{item.source.replace(/_/g, ' ')}</span>
+                        <span className="prr-case-subtitle">{sourceDisplayName(item.source)}</span>
                       </td>
                       <td>
                         <span
@@ -679,6 +685,9 @@ export function ComplianceTabs({
             canTransition={canEdit}
             busy={busy}
             onGatesUpdated={onGatesUpdated}
+            gateAttachment={bundle.gateAttachment}
+            canManageGate={canManageGate}
+            onGateAttachmentChanged={onGateAttachmentChanged}
             onAnnounce={onAnnounce}
             onTransitionExecuted={onTransitionExecuted}
           />

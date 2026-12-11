@@ -347,23 +347,23 @@ describe('Rovo proposals triggering WAIVER_WARNING & CONSISTENCY_CONFLICT and of
     const beforeBundle = (await loadCaseBundle(bridgeKey))!.bundle;
     const record = beforeBundle.records[0]!;
 
-    // Initially, PRR-2 has 1 active CONSISTENCY_CONFLICT on P-06 (DEMO_WITHHELD_FORMULA).
+    // Initially, PRR-2 has 1 active CONSISTENCY_CONFLICT on P-07 (DEMO_WITHHELD_FORMULA).
     const initialConflicts = beforeBundle.conflicts.filter((c) => c.status === 'ACTIVE');
     expect(initialConflicts).toHaveLength(1);
     expect(initialConflicts[0]).toMatchObject({
       type: 'CONSISTENCY_CONFLICT',
-      paragraphId: 'P-06',
+      paragraphId: 'P-07',
       precedentCaseKey: precedentKey,
       precedentExemptionCode: 'b(4)',
       acknowledged: false
     });
 
-    // Rovo proposes redacting DEMO_RELEASED_SENTENCE in P-05 -> immediately triggers WAIVER_WARNING!
+    // Rovo proposes redacting DEMO_RELEASED_SENTENCE in P-06 -> immediately triggers WAIVER_WARNING!
     const propRes = await rovoHandler(
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-05',
+        paragraphId: 'P-06',
         exactQuote: DEMO_RELEASED_SENTENCE,
         exemptionCode: 'b(5)',
         rationale: 'Deliberative committee scheduling note withheld pending legal review.'
@@ -392,12 +392,12 @@ describe('Rovo proposals triggering WAIVER_WARNING & CONSISTENCY_CONFLICT and of
     expect(gate4Before.passed).toBe(false);
     expect(gate4Before.blockingCount).toBe(2);
 
-    // Rovo proposes redacting DEMO_WITHHELD_FORMULA in P-06 -> officer UPHOLDS it -> CONSISTENCY_CONFLICT becomes RESOLVED!
+    // Rovo proposes redacting DEMO_WITHHELD_FORMULA in P-07 -> officer UPHOLDS it -> CONSISTENCY_CONFLICT becomes RESOLVED!
     const propFormula = await rovoHandler(
       {
         issueKey: bridgeKey,
         recordId: record.recordId,
-        paragraphId: 'P-06',
+        paragraphId: 'P-07',
         exactQuote: DEMO_WITHHELD_FORMULA,
         exemptionCode: 'b(4)',
         rationale: 'Confidential commercial contractor pricing method protected under trade secret law.'

@@ -12,6 +12,7 @@ import type { ExemptionCode, RedactionSource } from '../types/contracts';
 import { getExemptionTitle } from '../types/contracts';
 import type { ProjectedRecord } from '../utils/redactionProjection';
 import { PrrIcon } from './Icons';
+import { SAMPLE_PROPOSAL_LABEL } from '../utils/proposalLabels';
 
 export interface SafeRedactionProvenance {
   readonly id: string;
@@ -45,6 +46,8 @@ function sourceLabel(source: RedactionSource): string {
       return 'Deterministic PII Radar (Officer Converted)';
     case 'ROVO_AGENT':
       return 'Rovo Proposal (Officer Upheld)';
+    case 'SAMPLE_PROPOSAL':
+      return `${SAMPLE_PROPOSAL_LABEL} (Officer Upheld)`;
   }
 }
 

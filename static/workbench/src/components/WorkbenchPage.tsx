@@ -14,6 +14,7 @@ import type {
   CreateCasePayload,
   DeliveryRequest,
   ExecuteTransitionResult,
+  GateAttachment,
   ExemptionCode,
   FinalizeReleaseResult,
   IngestSourcePayload,
@@ -90,6 +91,8 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const [nonVerbatimFeedback, setNonVerbatimFeedback] = useState<NonVerbatimFeedback | null>(null);
 
   const [ingestOpen, setIngestOpen] = useState(false);
+  // Shown after a successful Seed; dismissing it lasts for this session only.
+  const [sampleBannerVisible, setSampleBannerVisible] = useState(false);
   const [ingestError, setIngestError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -831,6 +834,11 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     setReadOnlySummary((prev) => (prev ? { ...prev, gates } : prev));
   }, []);
 
+  const handleGateAttachmentChanged = useCallback((gateAttachment: GateAttachment): void => {
+    setBundle((prev) => (prev ? { ...prev, gateAttachment } : prev));
+    setReadOnlySummary((prev) => (prev ? { ...prev, gateAttachment } : prev));
+  }, []);
+
   const handleTransitionExecuted = async (result: ExecuteTransitionResult): Promise<void> => {
     const key = bundle?.case.issueKey ?? readOnlySummary?.issueKey;
     if (!key) return;
@@ -915,6 +923,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
       res.data.entries[0]?.issueKey ??
       null;
     await loadWorkspace(preferred);
+    setSampleBannerVisible(true);
     setFeedback({
       tone: 'success',
       text: `Realistic demo ready — Created: ${res.data.created}, Reused: ${res.data.reused}, Rebuilt: ${res.data.rebuilt}.`
@@ -932,6 +941,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
       return;
     }
     setResetDemoOpen(false);
+    setSampleBannerVisible(false);
     await loadWorkspace(null);
     showFeedback({
       tone: 'info',
@@ -1049,6 +1059,40 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
 
       {/* Live Feedback & Status Announcements */}
       <div className="prr-feedback-stack" aria-live="polite">
+        {sampleBannerVisible && bootstrap?.demo.seeded ? (
+          <div className="prr-banner prr-banner-info" role="status" data-testid="sample-data-banner">
+            <div className="prr-banner-content">
+              <PrrIcon name="information" label="" />
+              <span>These are sample requests. Import your own record to try it on real content.</span>
+            </div>
+            <div className="prr-inline-actions">
+              {bundle && canEdit && !readOnly ? (
+                <button
+                  type="button"
+                  className="prr-btn prr-btn-sm"
+                  data-testid="sample-banner-import-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setIngestError(null);
+                    setIngestOpen(true);
+                  }}
+                >
+                  <PrrIcon name="add" label="" />
+                  Import a record
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="prr-btn prr-btn-sm prr-btn-subtle"
+                aria-label="Dismiss sample data message"
+                data-testid="sample-banner-dismiss-btn"
+                onClick={() => setSampleBannerVisible(false)}
+              >
+                <PrrIcon name="close" label="Dismiss" />
+              </button>
+            </div>
+          </div>
+        ) : null}
         {feedback ? (
           <div className={`prr-banner prr-banner-${feedback.tone}`} role="status">
             <div className="prr-banner-content">
@@ -1214,6 +1258,9 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
               onGatesUpdated={handleGatesUpdated}
               onAnnounce={announce}
               onTransitionExecuted={handleTransitionExecuted}
+              gateAttachment={readOnlySummary.gateAttachment}
+              canManageGate={readOnlySummary.canManageGate === true}
+              onGateAttachmentChanged={handleGateAttachmentChanged}
             />
 
             {readOnlySummary.sealed ? (
@@ -1346,6 +1393,8 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
               canEdit={canEdit}
               onAnnounce={announce}
               onGatesUpdated={handleGatesUpdated}
+              canManageGate={bootstrap?.permissions.canManageGate === true}
+              onGateAttachmentChanged={handleGateAttachmentChanged}
               onTransitionExecuted={handleTransitionExecuted}
               onRetryDelivery={() => setFinalizeMode('retry')}
             />

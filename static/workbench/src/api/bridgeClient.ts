@@ -38,6 +38,10 @@ import type {
   ResponsiveRecord,
   SeedResult,
   UntrackCaseResult,
+  GateAttachment,
+  GateAttachPlan,
+  GateChangePayload,
+  GateChangeResult,
   VerifyReceiptResult,
   WorkspaceBootstrap
 } from '../types/contracts';
@@ -555,6 +559,18 @@ export const prrApi = {
     confirmIssueKey: string;
   }): Promise<ResolverResult<UntrackCaseResult>> {
     return callResolver<UntrackCaseResult>('untrackCase', payload);
+  },
+
+  getGateAttachPlan(issueKey: string): Promise<ResolverResult<GateAttachPlan>> {
+    return callResolver<GateAttachPlan>('getGateAttachPlan', { issueKey });
+  },
+
+  attachClosureGate(payload: GateChangePayload): Promise<ResolverResult<GateChangeResult>> {
+    return callResolver<GateChangeResult>('attachClosureGate', { ...payload });
+  },
+
+  removeClosureGate(payload: GateChangePayload): Promise<ResolverResult<GateChangeResult>> {
+    return callResolver<GateChangeResult>('removeClosureGate', { ...payload });
   }
 };
 
@@ -584,6 +600,10 @@ interface StandaloneState {
   cases: Map<string, StandaloneCaseData>;
   demoEntries: Array<{ demoSeedId: string; issueKey: string }>;
   conflictOncePending: boolean;
+  /** Preview of the project's closure gate: `?gate=NOT_SEEN|MISSING` starts without the validator. */
+  gate: GateAttachment;
+  gateAttached: boolean;
+  gateVersion: number;
 }
 
 const STANDALONE_STATE: StandaloneState = {
@@ -592,7 +612,10 @@ const STANDALONE_STATE: StandaloneState = {
   nextIssueNum: 4,
   cases: new Map(),
   demoEntries: [],
-  conflictOncePending: false
+  conflictOncePending: false,
+  gate: 'SEEN',
+  gateAttached: true,
+  gateVersion: 1
 };
 
 const STANDALONE_SPACES: ConfluenceSpace[] = [
@@ -1114,8 +1137,37 @@ function evaluateStandaloneGates(data: StandaloneCaseData): ClosureGateEvaluatio
   };
 }
 
+function standaloneCanManageGate(): boolean {
+  const params = readSearchParams();
+  return params.get('viewer') !== 'true' && params.get('admin') !== 'false';
+}
+
+function standaloneGatePlan(issueKey: string): GateAttachPlan {
+  const attached = STANDALONE_STATE.gateAttached;
+  return {
+    issueKey,
+    projectKey: 'PRR',
+    projectName: 'Public Records',
+    workflow: {
+      id: 'wf-preview',
+      name: 'Public Records workflow',
+      versionId: `ver-${STANDALONE_STATE.gateVersion}`,
+      versionNumber: STANDALONE_STATE.gateVersion,
+      teamManaged: false
+    },
+    transitions: [{ id: '31', name: 'Done', toStatusName: 'Done', hasGate: attached }],
+    otherGatedTransitions: [],
+    otherProjects: [{ key: 'OPS', name: 'Operations' }],
+    otherProjectsMore: 0,
+    attachable: !attached,
+    removable: attached,
+    blockedReason: null
+  };
+}
+
 function toBundleView(data: StandaloneCaseData): CaseBundleView {
   return {
+    gateAttachment: STANDALONE_STATE.gate,
     case: data.case,
     records: data.records,
     findings: data.findings,
@@ -1144,7 +1196,9 @@ function toSummaryView(data: StandaloneCaseData): CaseSummaryView {
     gates: evaluateStandaloneGates(data),
     sealed: isSealedStatus(data.case.status),
     isDemo: data.case.isDemo,
-    canEdit: readSearchParams().get('viewer') !== 'true'
+    canEdit: readSearchParams().get('viewer') !== 'true',
+    gateAttachment: STANDALONE_STATE.gate,
+    canManageGate: standaloneCanManageGate()
   };
 }
 
@@ -1375,6 +1429,7 @@ function seedStandaloneCases(): SeedResult {
       'demo:demo-bridge-inspection',
       [
         'Consolidated inspection file and repair bid summary for the Elm Creek bridge.',
+        'During the March site visit, Inspector R. Alvarez reported being on medical leave after knee surgery and asked that the follow-up be rescheduled.',
         'Lead inspector J. Miller (SSN 412-55-8192) can be reached at j.miller@cityworks.example or (555) 234-8910.',
         'Correspondence for the inspector is mailed to 742 Evergreen Terrace in the north district.',
         'Retainage payments are deposited to Account #: 8842-9910-4421 at the municipal treasury.',
@@ -1385,8 +1440,8 @@ function seedStandaloneCases(): SeedResult {
       ],
       nowIso
     );
-    const p7 = rec.paragraphs[6]!;
-    const p8 = rec.paragraphs[7]!;
+    const p7 = rec.paragraphs[7]!;
+    const p8 = rec.paragraphs[8]!;
     const q1 = 'unit price of $142,500 per span';
     const q2 = "Engineer's preliminary view: retrofit may be deferred";
     const s1 = p7.text.indexOf(q1);
@@ -1428,7 +1483,7 @@ function seedStandaloneCases(): SeedResult {
       findings: scanStandalonePii(rec),
       redactions: [
         {
-          id: 'red-demo-rovo-1',
+          id: 'red-demo-sample-1',
           issueKey,
           recordId: rec.recordId,
           paragraphId: p7.id,
@@ -1437,13 +1492,13 @@ function seedStandaloneCases(): SeedResult {
           endOffset: s1 + q1.length,
           exemptionCode: 'b(4)',
           rationale: 'Bid pricing is confidential commercial information supplied by the bidder.',
-          source: 'ROVO_AGENT',
+          source: 'SAMPLE_PROPOSAL',
           humanDecision: 'PENDING',
-          proposedBy: 'rovo-agent',
+          proposedBy: 'sample-data',
           proposedAt: nowIso
         },
         {
-          id: 'red-demo-rovo-2',
+          id: 'red-demo-sample-2',
           issueKey,
           recordId: rec.recordId,
           paragraphId: p8.id,
@@ -1452,9 +1507,9 @@ function seedStandaloneCases(): SeedResult {
           endOffset: s2 + q2.length,
           exemptionCode: 'b(5)',
           rationale: 'Predecisional engineering opinion that forms part of the deliberative process.',
-          source: 'ROVO_AGENT',
+          source: 'SAMPLE_PROPOSAL',
           humanDecision: 'PENDING',
-          proposedBy: 'rovo-agent',
+          proposedBy: 'sample-data',
           proposedAt: nowIso
         }
       ],
@@ -1547,9 +1602,9 @@ function seedStandaloneCases(): SeedResult {
           endOffset: s + q.length,
           exemptionCode: 'b(5)',
           rationale: 'Draft supervisory conclusion that remains predecisional and deliberative.',
-          source: 'ROVO_AGENT',
+          source: 'SAMPLE_PROPOSAL',
           humanDecision: 'PENDING',
-          proposedBy: 'rovo-agent',
+          proposedBy: 'sample-data',
           proposedAt: nowIso
         }
       ],
@@ -1577,6 +1632,11 @@ function ensureStandaloneInitialized(): void {
   }
   if (params.get('simulateConflict') === 'true') {
     STANDALONE_STATE.conflictOncePending = true;
+  }
+  const gateParam = params.get('gate');
+  if (gateParam === 'NOT_SEEN' || gateParam === 'MISSING') {
+    STANDALONE_STATE.gate = gateParam;
+    STANDALONE_STATE.gateAttached = false;
   }
   if (params.get('empty') !== 'true') {
     seedStandaloneCases();
@@ -1656,7 +1716,7 @@ function handleStandaloneResolver<T>(
       const bootstrap: WorkspaceBootstrap = {
         projectKey: 'PRR',
         currentUser: { accountId: 'officer-demo-1', displayName: 'Jordan Clerk', timeZone: 'UTC' },
-        permissions: { canEdit: !isViewer, canCreate: !isViewer },
+        permissions: { canEdit: !isViewer, canCreate: !isViewer, canManageGate: standaloneCanManageGate() },
         confluence: STANDALONE_STATE.confluence,
         cases: sortedCases,
         demo: {
@@ -2416,6 +2476,12 @@ function handleStandaloneResolver<T>(
       const data = STANDALONE_STATE.cases.get(issueKey);
       if (transitionId === '31' && data) {
         const gates = evaluateStandaloneGates(data);
+        if (!gates.passed && !STANDALONE_STATE.gateAttached) {
+          // Without the validator Jira lets a blocked case through: the preview records the bypass.
+          STANDALONE_STATE.gate = 'MISSING';
+          const slipped: ExecuteTransitionResult = { executed: true, caseStatus: data.case.status, gateAttachment: 'MISSING' };
+          return { ok: true, data: slipped as T };
+        }
         if (!gates.passed) {
           return {
             ok: false,
@@ -2428,7 +2494,11 @@ function handleStandaloneResolver<T>(
           data.case = { ...data.case, status: 'CLOSED', revision: data.case.revision + 1 };
         }
       }
-      const result: ExecuteTransitionResult = { executed: true, caseStatus: data ? data.case.status : null };
+      const result: ExecuteTransitionResult = {
+        executed: true,
+        caseStatus: data ? data.case.status : null,
+        gateAttachment: STANDALONE_STATE.gate
+      };
       return { ok: true, data: result as T };
     }
 
@@ -2603,6 +2673,34 @@ function handleStandaloneResolver<T>(
       const deletedKeys = data.records.length * 3 + 3;
       STANDALONE_STATE.cases.delete(issueKey);
       const res: UntrackCaseResult = { issueKey, deletedKeys };
+      return { ok: true, data: res as T };
+    }
+
+    case 'getGateAttachPlan':
+    case 'attachClosureGate':
+    case 'removeClosureGate': {
+      if (!standaloneCanManageGate()) {
+        return {
+          ok: false,
+          errorCode: 'INSUFFICIENT_PERMISSION',
+          message: 'Only Jira administrators can attach or remove the Closure Gate.'
+        };
+      }
+      const issueKey = String(payload.issueKey ?? '');
+      if (key === 'getGateAttachPlan') return { ok: true, data: standaloneGatePlan(issueKey) as T };
+      if (Number(payload.versionNumber) !== STANDALONE_STATE.gateVersion) {
+        return {
+          ok: false,
+          errorCode: 'WORKFLOW_CHANGED',
+          message: 'The workflow changed since you reviewed it. Review the changes again and confirm.'
+        };
+      }
+      const attach = key === 'attachClosureGate';
+      const changed = attach !== STANDALONE_STATE.gateAttached ? 1 : 0;
+      STANDALONE_STATE.gateAttached = attach;
+      STANDALONE_STATE.gateVersion += changed;
+      STANDALONE_STATE.gate = attach ? 'SEEN' : 'NOT_SEEN';
+      const res: GateChangeResult = { changedTransitions: changed, gateAttachment: STANDALONE_STATE.gate, plan: standaloneGatePlan(issueKey) };
       return { ok: true, data: res as T };
     }
 

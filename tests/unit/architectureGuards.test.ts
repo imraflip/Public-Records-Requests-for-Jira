@@ -93,10 +93,10 @@ describe('architecture guards', () => {
   });
 
   describe('layering', () => {
-    const INTEGRATIONS = ['src/integrations/jiraClient.ts', 'src/integrations/confluenceClient.ts'];
+    const INTEGRATIONS = ['src/integrations/jiraClient.ts', 'src/integrations/confluenceClient.ts', 'src/integrations/workflowClient.ts'];
     const SERVICES = FILES.filter((f) => f.path.slice(0, 'src/services/'.length) === 'src/services/');
 
-    it('imports @forge/api only from the two integration clients', () => {
+    it('imports @forge/api only from the integration clients', () => {
       expect(offenders(FILES.filter((f) => !INTEGRATIONS.includes(f.path)), /from\s*['"]@forge\/api['"]/)).toEqual([]);
       expect(offenders(FILES, /require\(\s*['"]@forge\/api['"]/)).toEqual([]);
     });
@@ -109,6 +109,7 @@ describe('architecture guards', () => {
       expect(SERVICES.map((f) => f.path).sort()).toEqual([
         'src/services/caseService.ts',
         'src/services/demoSeeder.ts',
+        'src/services/gateAttachService.ts',
         'src/services/ingestionService.ts',
         'src/services/releaseService.ts'
       ]);
@@ -140,7 +141,10 @@ describe('architecture guards', () => {
       expect(specs.sort()).toEqual(['../domain/closureGate', '../domain/types', '../storage/kvsRepository']);
       const text = stripComments(validator!.text);
       expect(text).not.toMatch(/@forge\/api|services\/|integrations\/|request(?:Jira|Confluence)/);
-      expect(text).not.toMatch(/\b(?:put|commit|append|record|mark|claim|delete|batchSet)\w*\(/);
+      // The one permitted write is the throttled per-project gate-seen marker.
+      const withoutMarker = text.replace(/\b(?:recordGateSeen|markGateSeen)\(/g, 'MARKER(');
+      expect(withoutMarker).not.toMatch(/\b(?:put|commit|append|record|mark|claim|delete|batchSet)\w*\(/);
+      expect(text.match(/\brecordGateSeen\(/g)).toHaveLength(1);
     });
 
     it('makes no app-scoped product calls', () => {
@@ -217,6 +221,7 @@ describe('architecture guards', () => {
         'read:jira-work',
         'write:jira-work',
         'read:jira-user',
+        'manage:jira-configuration',
         'read:page:confluence',
         'write:page:confluence',
         'read:space:confluence'

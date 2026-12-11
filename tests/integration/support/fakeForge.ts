@@ -225,7 +225,17 @@ const userClient = {
 
 const api = { asUser: () => userClient };
 
-export const apiModule = { default: api, route };
+export const FAKE_APP_ID = '0f0e0d0c-0000-4000-8000-000000000001';
+export const FAKE_ENVIRONMENT_ID = '0f0e0d0c-0000-4000-8000-000000000002';
+
+const getAppContext = () => ({
+  appAri: { appId: FAKE_APP_ID, toString: () => `ari:cloud:ecosystem::app/${FAKE_APP_ID}` },
+  environmentAri: { environmentId: FAKE_ENVIRONMENT_ID },
+  environmentType: 'DEVELOPMENT',
+  moduleKey: 'resolver'
+});
+
+export const apiModule = { default: api, route, getAppContext };
 
 // ---------------------------------------------------------------------------
 // Stateful site
