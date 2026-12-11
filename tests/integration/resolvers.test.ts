@@ -26,6 +26,8 @@ const EXPECTED_KEYS = [
   'getCaseBundle',
   'getCaseSummary',
   'ingestRecord',
+  'previewIngestSource',
+  'listIssueAttachments',
   'rescanPii',
   'searchConfluencePages',
   'listConfluenceSpaces',
@@ -75,7 +77,7 @@ describe('resolver registration', () => {
   it('registers exactly the expected keys', () => {
     expect([...registry.keys].sort()).toEqual([...EXPECTED_KEYS].sort());
     expect(new Set(registry.keys).size).toBe(registry.keys.length);
-    expect(registry.keys).toHaveLength(34);
+    expect(registry.keys).toHaveLength(36);
   });
 
   it('answers ping inside the envelope', async () => {
@@ -105,6 +107,12 @@ describe('envelope', () => {
       ['ingestRecord', { issueKey: 'PRR-1', expectedCaseRevision: 0, source: { type: 'STRUCTURED_PASTE', title: 't', rawText: 'x' } }],
       ['ingestRecord', { issueKey: 'PRR-1', expectedCaseRevision: 1, source: { type: 'CONFLUENCE_PAGE', pageId: '12/../3' } }],
       ['ingestRecord', { issueKey: 'PRR-1', expectedCaseRevision: 1, source: { type: 'STRUCTURED_PASTE', title: 't', rawText: 5 } }],
+      ['ingestRecord', { issueKey: 'PRR-1', expectedCaseRevision: 1, source: { type: 'EMAIL_PASTE', rawText: 'x', format: 'MSG' } }],
+      ['ingestRecord', { issueKey: 'PRR-1', expectedCaseRevision: 1, source: { type: 'JIRA_ATTACHMENT', sourceIssueKey: 'PRR-2', attachmentId: '10/../1' } }],
+      ['previewIngestSource', { issueKey: 'PRR-1', source: { type: 'EMAIL_PASTE', rawText: 7, format: 'PASTE' } }],
+      ['previewIngestSource', { issueKey: 'PRR-1', source: { type: 'JIRA_ATTACHMENT', sourceIssueKey: 'bad key', attachmentId: '1' } }],
+      ['listIssueAttachments', { caseIssueKey: 'PRR-1', sourceIssueKey: 'PRR-2?x=1' }],
+      ['listIssueAttachments', { sourceIssueKey: 'PRR-2' }],
       ['rescanPii', { issueKey: 'PRR-1', expectedCaseRevision: 1, recordId: 'REC_UPPER' }],
       ['resolvePiiFinding', { issueKey: 'PRR-1', expectedCaseRevision: 1, recordId: 'rec-1', findingId: 'pii-1', action: 'MAYBE' }],
       ['createManualRedaction', { issueKey: 'PRR-1', expectedCaseRevision: 1, recordId: 'rec-1', paragraphId: 'P1', exactQuote: 'x', exemptionCode: 'b(4)', rationale: 'r' }],

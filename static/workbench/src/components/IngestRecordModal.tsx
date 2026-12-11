@@ -1,17 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { prrApi } from '../api/bridgeClient';
 import type {
   ConfluenceAvailability,
   ConfluencePageRef,
   ConfluenceSpace,
-  IngestSourcePayload
+  IngestPreview,
+  IngestSourcePayload,
+  IssueAttachmentItem
 } from '../types/contracts';
-import { MAX_RECORD_BYTES } from '../types/contracts';
+import { MAX_BROWSER_SEND_BYTES, MAX_RECORD_BYTES, MAX_SOURCE_FILE_BYTES } from '../types/contracts';
 import { utf8ByteLength } from '../utils/redactionProjection';
+import { fileSizeLabel, removedQuotedLinesLine, removedRepeatsLine } from '../utils/emailPreviewText';
 import { PrrIcon } from './Icons';
 
 export interface IngestRecordModalProps {
   open: boolean;
+  /** The case issue: previews run against it and the attachment picker starts on it. */
+  caseIssueKey: string;
   confluence: ConfluenceAvailability;
   busy: boolean;
   errorMessage: string | null;
@@ -19,10 +24,86 @@ export interface IngestRecordModalProps {
   onSubmit: (source: IngestSourcePayload) => Promise<boolean>;
 }
 
-type IngestTab = 'STRUCTURED_PASTE' | 'JIRA_ISSUE_THREAD' | 'CONFLUENCE_PAGE';
+type IngestTab = 'STRUCTURED_PASTE' | 'EMAIL_PASTE' | 'JIRA_ISSUE_THREAD' | 'JIRA_ATTACHMENT' | 'CONFLUENCE_PAGE';
+
+const FILE_TOO_LARGE = 'This file is larger than 2 MB.';
+const TOO_LARGE_TO_SEND =
+  'This is too large to send from the browser. Attach the file to a Jira issue and import it with Jira attachment.';
+const ONLY_EML = 'Only .eml files can be dropped here. Use Jira attachment for .txt and .html files.';
+
+/** Bytes the text takes inside a resolver request (JSON escaping included). */
+function sendBytes(text: string): number {
+  return utf8ByteLength(JSON.stringify(text));
+}
+
+function PreviewCards({ preview }: { preview: IngestPreview }): React.ReactElement {
+  const repeats = removedRepeatsLine(preview.removedRepeatedParagraphs);
+  const quoted = removedQuotedLinesLine(preview.removedQuotedLines);
+  return (
+    <div className="prr-ingest-preview" data-testid="ingest-preview">
+      {repeats || quoted ? (
+        <div className="prr-ingest-removed" data-testid="ingest-removed" role="status">
+          {repeats ? <p data-testid="ingest-removed-repeats">{repeats}</p> : null}
+          {quoted ? <p data-testid="ingest-removed-quoted">{quoted}</p> : null}
+        </div>
+      ) : null}
+      <p className="prr-field-hint">
+        {preview.paragraphCount === 1 ? '1 paragraph' : `${preview.paragraphCount} paragraphs`} will be saved (
+        {preview.normalizedBytes.toLocaleString()} bytes).
+      </p>
+      {preview.messages.map((m, idx) => (
+        <article key={idx} className="prr-email-card" data-testid="email-card" aria-label={m.headerParagraph === null ? 'File text' : `Message ${idx + 1}`}>
+          <header className="prr-email-card-header">
+            <strong>{m.headerParagraph === null ? 'File text' : `Message ${idx + 1}`}</strong>
+            {m.headerParagraph !== null ? (
+              <dl className="prr-email-card-fields">
+                {m.from ? (
+                  <>
+                    <dt>From</dt>
+                    <dd data-testid="email-card-from">{m.from}</dd>
+                  </>
+                ) : null}
+                {m.to ? (
+                  <>
+                    <dt>To</dt>
+                    <dd>{m.to}</dd>
+                  </>
+                ) : null}
+                {m.cc ? (
+                  <>
+                    <dt>Cc</dt>
+                    <dd>{m.cc}</dd>
+                  </>
+                ) : null}
+                {m.sent ? (
+                  <>
+                    <dt>Sent</dt>
+                    <dd>{m.sent}</dd>
+                  </>
+                ) : null}
+                {m.subject ? (
+                  <>
+                    <dt>Subject</dt>
+                    <dd>{m.subject}</dd>
+                  </>
+                ) : null}
+              </dl>
+            ) : null}
+          </header>
+          <div className="prr-email-card-body">
+            {m.paragraphs.map((p, i) => (
+              <p key={i}>{p}</p>
+            ))}
+          </div>
+        </article>
+      ))}
+    </div>
+  );
+}
 
 export function IngestRecordModal({
   open,
+  caseIssueKey,
   confluence,
   busy,
   errorMessage,
@@ -36,8 +117,29 @@ export function IngestRecordModal({
   const [custodianLabel, setCustodianLabel] = useState('');
   const [rawText, setRawText] = useState('');
 
+  // Paste an email fields
+  const [emailText, setEmailText] = useState('');
+  const [emlFile, setEmlFile] = useState<{ name: string; text: string } | null>(null);
+  const [fileNote, setFileNote] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Jira Thread fields
   const [sourceIssueKey, setSourceIssueKey] = useState('');
+
+  // Jira attachment fields
+  const [attachIssueKey, setAttachIssueKey] = useState(caseIssueKey);
+  const [attachments, setAttachments] = useState<IssueAttachmentItem[] | null>(null);
+  const [attachLoading, setAttachLoading] = useState(false);
+  const [attachNote, setAttachNote] = useState<string | null>(null);
+  const [selectedAttachmentId, setSelectedAttachmentId] = useState('');
+
+  // Preview step (Paste an email and Jira attachment)
+  const [preview, setPreview] = useState<IngestPreview | null>(null);
+  const [previewSource, setPreviewSource] = useState<IngestSourcePayload | null>(null);
+  const [previewTitle, setPreviewTitle] = useState('');
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // Confluence picker fields
   const [spaces, setSpaces] = useState<ConfluenceSpace[]>([]);
@@ -56,6 +158,12 @@ export function IngestRecordModal({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  useEffect(() => {
+    setAttachIssueKey(caseIssueKey);
+    setAttachments(null);
+    setSelectedAttachmentId('');
+  }, [caseIssueKey]);
 
   useEffect(() => {
     if (!open || !confluence.available || tab !== 'CONFLUENCE_PAGE') return;
@@ -97,9 +205,119 @@ export function IngestRecordModal({
 
   const byteCount = utf8ByteLength(rawText);
   const exceedsLimit = byteCount > MAX_RECORD_BYTES;
+  const emailTooLarge = emlFile === null && sendBytes(emailText) > MAX_BROWSER_SEND_BYTES;
+  const previewMode = tab === 'EMAIL_PASTE' || tab === 'JIRA_ATTACHMENT';
+
+  const clearPreview = (): void => {
+    setPreview(null);
+    setPreviewSource(null);
+    setPreviewTitle('');
+    setPreviewError(null);
+  };
+
+  const switchTab = (next: IngestTab): void => {
+    setTab(next);
+    clearPreview();
+  };
+
+  const runPreview = async (source: IngestSourcePayload): Promise<void> => {
+    setPreviewBusy(true);
+    setPreviewError(null);
+    const res = await prrApi.previewIngestSource({ issueKey: caseIssueKey, source });
+    setPreviewBusy(false);
+    if (!res.ok) {
+      setPreview(null);
+      setPreviewSource(null);
+      setPreviewError(res.message);
+      return;
+    }
+    setPreview(res.data);
+    setPreviewSource(source);
+    setPreviewTitle(res.data.title);
+  };
+
+  const currentPreviewSource = (): IngestSourcePayload | null => {
+    if (tab === 'EMAIL_PASTE') {
+      if (emlFile !== null) return { type: 'EMAIL_PASTE', rawText: emlFile.text, format: 'EML', filename: emlFile.name };
+      return emailText.trim().length > 0 && !emailTooLarge ? { type: 'EMAIL_PASTE', rawText: emailText, format: 'PASTE' } : null;
+    }
+    if (tab === 'JIRA_ATTACHMENT' && selectedAttachmentId !== '') {
+      return { type: 'JIRA_ATTACHMENT', sourceIssueKey: attachIssueKey.trim().toUpperCase(), attachmentId: selectedAttachmentId };
+    }
+    return null;
+  };
+
+  const acceptFile = async (file: File | undefined): Promise<void> => {
+    setFileNote(null);
+    clearPreview();
+    if (!file) return;
+    if (!/\.eml$/i.test(file.name)) {
+      setFileNote(ONLY_EML);
+      return;
+    }
+    if (file.size > MAX_SOURCE_FILE_BYTES) {
+      setFileNote(FILE_TOO_LARGE);
+      return;
+    }
+    const text = await file.text();
+    if (sendBytes(text) > MAX_BROWSER_SEND_BYTES) {
+      setFileNote(TOO_LARGE_TO_SEND);
+      return;
+    }
+    const loaded = { name: file.name, text };
+    setEmlFile(loaded);
+    setEmailText('');
+    await runPreview({ type: 'EMAIL_PASTE', rawText: loaded.text, format: 'EML', filename: loaded.name });
+  };
+
+  const loadAttachments = async (): Promise<void> => {
+    clearPreview();
+    setAttachLoading(true);
+    setAttachNote(null);
+    setSelectedAttachmentId('');
+    const res = await prrApi.listIssueAttachments({ caseIssueKey, sourceIssueKey: attachIssueKey.trim().toUpperCase() });
+    setAttachLoading(false);
+    if (!res.ok) {
+      setAttachments(null);
+      setAttachNote(res.message);
+      return;
+    }
+    setAttachments(res.data.items);
+    if (res.data.items.length === 0) setAttachNote('This issue has no attachments.');
+  };
+
+  const resetFields = (): void => {
+    setTitle('');
+    setCustodianLabel('');
+    setRawText('');
+    setSourceIssueKey('');
+    setSelectedPageId('');
+    setEmailText('');
+    setEmlFile(null);
+    setFileNote(null);
+    setSelectedAttachmentId('');
+    clearPreview();
+  };
 
   const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
+    if (previewMode) {
+      if (preview === null || previewSource === null) {
+        const source = currentPreviewSource();
+        if (source !== null) await runPreview(source);
+        return;
+      }
+      const titled: IngestSourcePayload =
+        previewSource.type === 'EMAIL_PASTE' || previewSource.type === 'JIRA_ATTACHMENT'
+          ? { ...previewSource, title: previewTitle.trim() }
+          : previewSource;
+      if (await onSubmit(titled)) {
+        resetFields();
+        onClose();
+      }
+      return;
+    }
+
     let payload: IngestSourcePayload;
     if (tab === 'STRUCTURED_PASTE') {
       payload = {
@@ -122,14 +340,46 @@ export function IngestRecordModal({
 
     const ok = await onSubmit(payload);
     if (ok) {
-      setTitle('');
-      setCustodianLabel('');
-      setRawText('');
-      setSourceIssueKey('');
-      setSelectedPageId('');
+      resetFields();
       onClose();
     }
   };
+
+  const tabButton = (id: IngestTab, label: string, extra: { disabled?: boolean; title?: string } = {}): React.ReactElement => (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={tab === id}
+      className="prr-tab-btn"
+      data-testid={`ingest-tab-${id}`}
+      disabled={extra.disabled}
+      title={extra.title}
+      onClick={() => switchTab(id)}
+    >
+      {label}
+    </button>
+  );
+
+  const primaryDisabled =
+    busy ||
+    previewBusy ||
+    (tab === 'STRUCTURED_PASTE' && (title.trim().length === 0 || rawText.trim().length === 0 || exceedsLimit)) ||
+    (tab === 'JIRA_ISSUE_THREAD' && sourceIssueKey.trim().length === 0) ||
+    (tab === 'CONFLUENCE_PAGE' && (!confluence.available || selectedPageId === '')) ||
+    (previewMode && preview === null && currentPreviewSource() === null) ||
+    (previewMode && preview !== null && previewTitle.trim().length === 0);
+
+  const primaryLabel = previewMode
+    ? preview === null
+      ? previewBusy
+        ? 'Preparing preview...'
+        : 'Preview'
+      : busy
+        ? 'Saving...'
+        : 'Save record'
+    : busy
+      ? 'Ingesting...'
+      : 'Ingest & Scan Record';
 
   return (
     <div
@@ -141,7 +391,7 @@ export function IngestRecordModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="prr-modal">
+      <div className="prr-modal prr-modal-wide">
         <div className="prr-modal-header">
           <h2 id="prr-ingest-modal-title" className="prr-modal-title">
             Ingest Responsive Record
@@ -159,39 +409,14 @@ export function IngestRecordModal({
         <form onSubmit={handleSubmit}>
           <div className="prr-modal-body">
             <div className="prr-tab-bar" role="tablist" aria-label="Ingestion Source Type">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'STRUCTURED_PASTE'}
-                className="prr-tab-btn"
-                onClick={() => setTab('STRUCTURED_PASTE')}
-              >
-                Structured Paste
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'JIRA_ISSUE_THREAD'}
-                className="prr-tab-btn"
-                onClick={() => setTab('JIRA_ISSUE_THREAD')}
-              >
-                Jira Issue Thread
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'CONFLUENCE_PAGE'}
-                className="prr-tab-btn"
-                disabled={!confluence.available}
-                title={
-                  confluence.available
-                    ? 'Import a live Confluence Cloud page'
-                    : 'Confluence is not connected on this site'
-                }
-                onClick={() => setTab('CONFLUENCE_PAGE')}
-              >
-                Confluence Page {!confluence.available ? '(Unavailable)' : ''}
-              </button>
+              {tabButton('STRUCTURED_PASTE', 'Structured Paste')}
+              {tabButton('EMAIL_PASTE', 'Paste an email')}
+              {tabButton('JIRA_ISSUE_THREAD', 'Jira Issue Thread')}
+              {tabButton('JIRA_ATTACHMENT', 'Jira attachment')}
+              {tabButton('CONFLUENCE_PAGE', `Confluence Page${!confluence.available ? ' (Unavailable)' : ''}`, {
+                disabled: !confluence.available,
+                title: confluence.available ? 'Import a live Confluence Cloud page' : 'Confluence is not connected on this site'
+              })}
             </div>
 
             {!confluence.available ? (
@@ -206,11 +431,11 @@ export function IngestRecordModal({
               </div>
             ) : null}
 
-            {errorMessage ? (
-              <div className="prr-banner prr-banner-danger" role="alert">
+            {errorMessage || previewError ? (
+              <div className="prr-banner prr-banner-danger" role="alert" data-testid="ingest-error">
                 <div className="prr-banner-content">
                   <PrrIcon name="error" label="" />
-                  <span>{errorMessage}</span>
+                  <span>{previewError ?? errorMessage}</span>
                 </div>
               </div>
             ) : null}
@@ -283,6 +508,76 @@ export function IngestRecordModal({
               </>
             ) : null}
 
+            {tab === 'EMAIL_PASTE' && preview === null ? (
+              <>
+                <div className="prr-field">
+                  <label className="prr-field-label" htmlFor="prr-email-body">
+                    Email thread
+                  </label>
+                  <textarea
+                    id="prr-email-body"
+                    className="prr-textarea"
+                    style={{ minHeight: 160 }}
+                    value={emailText}
+                    data-testid="email-paste-text"
+                    onChange={(e) => {
+                      setEmailText(e.target.value);
+                      setEmlFile(null);
+                      setFileNote(null);
+                      clearPreview();
+                    }}
+                    placeholder="Paste the whole thread, newest message first, as your mail client shows it."
+                  />
+                  {emailTooLarge ? (
+                    <span className="prr-field-error">{TOO_LARGE_TO_SEND}</span>
+                  ) : (
+                    <span className="prr-field-hint">
+                      Messages are split at header blocks and &quot;On ..., ... wrote:&quot; lines. Lines starting
+                      with &gt; and paragraphs repeated from older messages are removed.
+                    </span>
+                  )}
+                </div>
+                <div
+                  className={`prr-drop-zone${dragOver ? ' prr-drop-zone-active' : ''}`}
+                  data-testid="eml-drop-zone"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOver(false);
+                    void acceptFile(e.dataTransfer.files[0]);
+                  }}
+                >
+                  <PrrIcon name="file" label="" />
+                  <span>{emlFile ? `Loaded ${emlFile.name}` : 'Drop an .eml file here'}</span>
+                  <button type="button" className="prr-btn prr-btn-sm" onClick={() => fileInputRef.current?.click()}>
+                    Choose file
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".eml,message/rfc822"
+                    data-testid="eml-file-input"
+                    className="prr-sr-only"
+                    onChange={(e) => {
+                      void acceptFile(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+                {fileNote ? (
+                  <span className="prr-field-error" data-testid="eml-file-note">
+                    {fileNote}
+                  </span>
+                ) : (
+                  <span className="prr-field-hint">The file is read in your browser and sent only to this app.</span>
+                )}
+              </>
+            ) : null}
+
             {tab === 'JIRA_ISSUE_THREAD' ? (
               <div className="prr-field">
                 <label className="prr-field-label" htmlFor="prr-jira-key">
@@ -302,6 +597,103 @@ export function IngestRecordModal({
                   paragraphs using your Jira permissions.
                 </span>
               </div>
+            ) : null}
+
+            {tab === 'JIRA_ATTACHMENT' && preview === null ? (
+              <>
+                <div className="prr-field">
+                  <label className="prr-field-label" htmlFor="prr-attach-key">
+                    Jira issue key
+                  </label>
+                  <div className="prr-inline-row">
+                    <input
+                      id="prr-attach-key"
+                      className="prr-input prr-mono"
+                      type="text"
+                      value={attachIssueKey}
+                      data-testid="attachment-issue-key"
+                      onChange={(e) => {
+                        setAttachIssueKey(e.target.value);
+                        setAttachments(null);
+                        setSelectedAttachmentId('');
+                        clearPreview();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="prr-btn"
+                      data-testid="load-attachments"
+                      disabled={attachLoading || attachIssueKey.trim().length === 0}
+                      onClick={() => void loadAttachments()}
+                    >
+                      {attachLoading ? 'Loading...' : 'Load attachments'}
+                    </button>
+                  </div>
+                  <span className="prr-field-hint">
+                    .eml, .txt and .html files up to 2 MB, read with your Jira permissions.
+                  </span>
+                </div>
+                {attachNote ? <div className="prr-banner prr-banner-warning">{attachNote}</div> : null}
+                {attachments && attachments.length > 0 ? (
+                  <div className="prr-attachment-list" role="radiogroup" aria-label="Attachments" data-testid="attachment-list">
+                    {attachments.map((a) => {
+                      const disabled = a.refusal !== null;
+                      return (
+                        <label
+                          key={a.id}
+                          className={`prr-attachment-item${disabled ? ' prr-attachment-item-disabled' : ''}`}
+                          data-testid="attachment-item"
+                          data-supported={a.supported ? 'true' : 'false'}
+                        >
+                          <input
+                            type="radio"
+                            name="prr-attachment"
+                            value={a.id}
+                            checked={selectedAttachmentId === a.id}
+                            disabled={disabled}
+                            onChange={() => {
+                              setSelectedAttachmentId(a.id);
+                              clearPreview();
+                            }}
+                          />
+                          <span className="prr-attachment-text">
+                            <span className="prr-attachment-name">{a.filename}</span>
+                            <span className="prr-field-hint">
+                              {fileSizeLabel(a.size)} · {a.authorDisplayName}
+                            </span>
+                            {a.refusal ? (
+                              <span className="prr-field-hint" data-testid="attachment-refusal">
+                                {a.refusal}
+                              </span>
+                            ) : null}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+
+            {previewMode && preview !== null ? (
+              <>
+                <div className="prr-field">
+                  <label className="prr-field-label" htmlFor="prr-preview-title">
+                    Record title
+                  </label>
+                  <input
+                    id="prr-preview-title"
+                    className="prr-input"
+                    type="text"
+                    value={previewTitle}
+                    data-testid="preview-title"
+                    onChange={(e) => setPreviewTitle(e.target.value)}
+                    maxLength={255}
+                    required
+                  />
+                </div>
+                <PreviewCards preview={preview} />
+              </>
             ) : null}
 
             {tab === 'CONFLUENCE_PAGE' && confluence.available ? (
@@ -373,22 +765,18 @@ export function IngestRecordModal({
           </div>
 
           <div className="prr-modal-footer">
+            {previewMode && preview !== null ? (
+              <button type="button" className="prr-btn" data-testid="preview-back" onClick={clearPreview} disabled={busy}>
+                <PrrIcon name="arrow-left" label="" />
+                Back
+              </button>
+            ) : null}
             <button type="button" className="prr-btn" onClick={onClose} disabled={busy}>
               Cancel
             </button>
-            <button
-              type="submit"
-              className="prr-btn prr-btn-primary"
-              disabled={
-                busy ||
-                (tab === 'STRUCTURED_PASTE' &&
-                  (title.trim().length === 0 || rawText.trim().length === 0 || exceedsLimit)) ||
-                (tab === 'JIRA_ISSUE_THREAD' && sourceIssueKey.trim().length === 0) ||
-                (tab === 'CONFLUENCE_PAGE' && (!confluence.available || selectedPageId === ''))
-              }
-            >
-              <PrrIcon name="add" label="" />
-              {busy ? 'Ingesting...' : 'Ingest & Scan Record'}
+            <button type="submit" className="prr-btn prr-btn-primary" data-testid="ingest-primary" disabled={primaryDisabled}>
+              <PrrIcon name={previewMode && preview === null ? 'eye-open' : 'add'} label="" />
+              {primaryLabel}
             </button>
           </div>
         </form>

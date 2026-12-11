@@ -239,6 +239,7 @@ describe('architecture guards', () => {
     const ALLOWED: Record<string, readonly string[]> = {
       types: [],
       normalizer: ['types'],
+      emailThread: ['types', 'normalizer'],
       exemptions: ['types', 'normalizer'],
       clockEngine: ['types', 'normalizer', 'exemptions'],
       piiRadar: ['types', 'normalizer', 'exemptions'],

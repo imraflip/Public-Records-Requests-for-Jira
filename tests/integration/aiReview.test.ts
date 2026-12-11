@@ -158,6 +158,43 @@ describe('one shared propose guard', () => {
   });
 });
 
+describe('email records', () => {
+  it('accepts a Rovo proposal and an AI review candidate on message paragraphs with exact quotes', async () => {
+    const created = await createCase(liveActor(), { mode: 'CREATE_ISSUE', requestTitle: 'Email case' });
+    const thread = [SSN_PARA, 'From: Ana Ruiz\nSent: Monday 8:00 AM\nSubject: Site visit', MEDICAL].join('\n\n');
+    const ingested = await ingestRecord(liveActor(), {
+      issueKey: created.case.issueKey,
+      expectedCaseRevision: created.revision,
+      source: { type: 'EMAIL_PASTE', format: 'PASTE', rawText: thread }
+    });
+    const issueKey = created.case.issueKey;
+    const recordId = ingested.recordId as string;
+    const texts = (ingested.view.records[0] as { paragraphs: Array<{ text: string }> }).paragraphs.map((p) => p.text);
+    expect(texts).toEqual(['Message 1 | From: Ana Ruiz | Date: Monday 8:00 AM | Subject: Site visit', MEDICAL, 'Message 2', SSN_PARA]);
+
+    const viaRovo = await rovoHandler(
+      { issueKey, recordId, paragraphId: 'P-04', exactQuote: '412-55-8192', exemptionCode: 'b(6)', rationale: RATIONALE },
+      { moduleKey: 'prr-propose-redaction', principal: { accountId: ACCOUNT_ID }, extension: { project: { key: PROJECT_KEY } } }
+    );
+    expect(viaRovo).toMatchObject({ ok: true });
+    const misquote = await rovoHandler(
+      { issueKey, recordId, paragraphId: 'P-02', exactQuote: 'on sick leave after knee surgery', exemptionCode: 'b(6)', rationale: RATIONALE },
+      { moduleKey: 'prr-propose-redaction', principal: { accountId: ACCOUNT_ID }, extension: { project: { key: PROJECT_KEY } } }
+    );
+    expect(misquote).toMatchObject({ ok: false, errorCode: 'NON_VERBATIM_QUOTE', targetParagraphText: MEDICAL });
+
+    llm.replies = [reply(cand('P-02', 'on medical leave after knee surgery'))];
+    const job = await startAndRun(issueKey, recordId);
+    expect(job).toMatchObject({ status: 'DONE', proposed: 1, dropped: 0 });
+    const items = await redactions(issueKey);
+    expect(items.map((r) => [r.source, r.paragraphId, r.humanDecision, r.exactQuote])).toEqual([
+      ['ROVO_AGENT', 'P-04', 'PENDING', '412-55-8192'],
+      ['AI_REVIEW', 'P-02', 'PENDING', 'on medical leave after knee surgery']
+    ]);
+    for (const r of items) expect(texts[Number(r.paragraphId.slice(2)) - 1]!.slice(r.startOffset, r.endOffset)).toBe(r.exactQuote);
+  });
+});
+
 describe('AI review worker', () => {
   it('reviews in groups of up to 12 paragraphs and reports progress per group', async () => {
     const paragraphs = Array.from({ length: 30 }, (_, i) => `Culvert maintenance paragraph number ${i + 1} with routine notes.`);

@@ -99,7 +99,9 @@ function agencyName(issueKey: string): string {
 const SOURCE_LABELS: Readonly<Record<SourceType, string>> = Object.freeze({
   CONFLUENCE_PAGE: 'Confluence page',
   JIRA_ISSUE_THREAD: 'Jira issue thread',
-  STRUCTURED_PASTE: 'Submitted document'
+  STRUCTURED_PASTE: 'Submitted document',
+  EMAIL_PASTE: 'Email thread',
+  JIRA_ATTACHMENT: 'Jira attachment'
 });
 
 function exemptionsInvoked(rows: readonly VaughnRow[]): Array<{ code: ExemptionCode; title: string; count: number }> {

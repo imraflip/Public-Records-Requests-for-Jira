@@ -1090,6 +1090,140 @@ textarea:focus-visible,
   gap: var(--ds-space-100, 8px);
 }
 
+/* Ingest modal: email and attachment sources */
+.prr-modal-wide {
+  max-width: 780px;
+}
+
+.prr-inline-row {
+  display: flex;
+  gap: var(--ds-space-100, 8px);
+  align-items: center;
+}
+
+.prr-inline-row .prr-input {
+  flex: 1;
+}
+
+.prr-drop-zone {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-100, 8px);
+  padding: var(--ds-space-200, 16px);
+  border: 1px dashed var(--ds-border-bold, #758195);
+  border-radius: var(--ds-radius-medium, 6px);
+  background-color: var(--ds-surface-sunken, #f7f8f9);
+  color: var(--ds-text-subtle, #44546f);
+}
+
+.prr-drop-zone span {
+  flex: 1;
+}
+
+.prr-drop-zone-active {
+  border-color: var(--ds-border-selected, #0c66e4);
+  background-color: var(--ds-background-selected, #e9f2ff);
+}
+
+.prr-attachment-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ds-border, #091e4224);
+  border-radius: var(--ds-radius-medium, 6px);
+}
+
+.prr-attachment-item {
+  display: flex;
+  gap: var(--ds-space-100, 8px);
+  align-items: flex-start;
+  padding: var(--ds-space-100, 8px) var(--ds-space-150, 12px);
+  cursor: pointer;
+}
+
+.prr-attachment-item + .prr-attachment-item {
+  border-top: 1px solid var(--ds-border, #091e4224);
+}
+
+.prr-attachment-item-disabled {
+  cursor: not-allowed;
+  color: var(--ds-text-subtlest, #626f86);
+}
+
+.prr-attachment-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-025, 2px);
+}
+
+.prr-attachment-name {
+  font-weight: var(--ds-font-weight-semibold, 600);
+}
+
+.prr-ingest-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-100, 8px);
+}
+
+.prr-ingest-removed {
+  padding: var(--ds-space-100, 8px) var(--ds-space-150, 12px);
+  border: 1px solid var(--ds-border-information, #1d7afc);
+  border-radius: var(--ds-radius-medium, 6px);
+  background-color: var(--ds-background-information, #e9f2ff);
+  color: var(--ds-text, #172b4d);
+}
+
+.prr-ingest-removed p {
+  margin: 0;
+}
+
+.prr-email-card {
+  border: 1px solid var(--ds-border, #091e4224);
+  border-radius: var(--ds-radius-medium, 6px);
+  background-color: var(--ds-surface-raised, #ffffff);
+  box-shadow: var(--ds-shadow-raised, 0 1px 1px #091e4240, 0 0 1px #091e424f);
+}
+
+.prr-email-card-header {
+  padding: var(--ds-space-100, 8px) var(--ds-space-150, 12px);
+  border-bottom: 1px solid var(--ds-border, #091e4224);
+  background-color: var(--ds-surface-sunken, #f7f8f9);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-050, 4px);
+}
+
+.prr-email-card-fields {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: var(--ds-space-100, 8px);
+  row-gap: var(--ds-space-025, 2px);
+  font: var(--ds-font-body-small, 400 12px/16px inherit);
+}
+
+.prr-email-card-fields dt {
+  color: var(--ds-text-subtle, #44546f);
+}
+
+.prr-email-card-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.prr-email-card-body {
+  padding: var(--ds-space-100, 8px) var(--ds-space-150, 12px);
+}
+
+.prr-email-card-body p {
+  margin: 0 0 var(--ds-space-075, 6px);
+  white-space: pre-wrap;
+}
+
+.prr-email-card-body p:last-child {
+  margin-bottom: 0;
+}
+
 /* ---------------------------------------------------------------------------
  * Empty Workspace Onboarding Card
  * --------------------------------------------------------------------------- */

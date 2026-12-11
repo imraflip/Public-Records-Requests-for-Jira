@@ -24,8 +24,11 @@ import type {
   FinalizeReleaseResult,
   GateCheckResult,
   HoldInterval,
+  IngestPreview,
+  IngestPreviewMessage,
   IngestResult,
   IngestSourcePayload,
+  IssueAttachmentItem,
   IssueTransition,
   PiiFinding,
   PiiType,
@@ -48,6 +51,7 @@ import type {
 } from '../types/contracts';
 import {
   MAX_RECORD_BYTES,
+  MAX_SOURCE_FILE_BYTES,
   MIN_ACK_NOTE_LENGTH,
   MIN_RATIONALE_LENGTH,
   isSealedStatus
@@ -60,6 +64,13 @@ import {
   sanitizeText,
   utf8ByteLength
 } from '../utils/redactionProjection';
+import {
+  STANDALONE_DEMO_EMAIL_THREAD,
+  previewMessagesStandalone,
+  readEmlStandalone,
+  recordParagraphsStandalone,
+  splitEmailThreadStandalone
+} from './standaloneEmail';
 
 export const WORKBENCH_MODULE_KEY = 'prr-workbench-project-page';
 export const ISSUE_PANEL_MODULE_KEY = 'prr-issue-compliance-panel';
@@ -392,6 +403,14 @@ export const prrApi = {
     source: IngestSourcePayload;
   }): Promise<ResolverResult<IngestResult>> {
     return callResolver<IngestResult>('ingestRecord', payload);
+  },
+
+  previewIngestSource(payload: { issueKey: string; source: IngestSourcePayload }): Promise<ResolverResult<IngestPreview>> {
+    return callResolver<IngestPreview>('previewIngestSource', payload);
+  },
+
+  listIssueAttachments(payload: { caseIssueKey: string; sourceIssueKey: string }): Promise<ResolverResult<{ items: IssueAttachmentItem[] }>> {
+    return callResolver<{ items: IssueAttachmentItem[] }>('listIssueAttachments', payload);
   },
 
   rescanPii(payload: {
@@ -1557,6 +1576,24 @@ function seedStandaloneCases(): SeedResult {
     const p3 = rec.paragraphs[2]!;
     const q = "Supervisor's draft finding: operator fatigue likely contributed";
     const s = p3.text.indexOf(q);
+    const emailSplit = splitEmailThreadStandalone(STANDALONE_DEMO_EMAIL_THREAD);
+    const emailRec: ResponsiveRecord = {
+      ...buildRecordFromParagraphs(
+        issueKey,
+        'rec-hold-email-1',
+        'Email thread: Plow 14 trailer contact',
+        undefined,
+        'EMAIL_PASTE',
+        'email:paste',
+        recordParagraphsStandalone(emailSplit),
+        nowIso
+      ),
+      email: {
+        messageCount: emailSplit.messages.length,
+        removedRepeatedParagraphs: emailSplit.removedRepeatedParagraphs,
+        removedQuotedLines: emailSplit.removedQuotedLines
+      }
+    };
 
     return {
       case: {
@@ -1595,6 +1632,13 @@ function seedStandaloneCases(): SeedResult {
             sourceType: rec.sourceType,
             sourceHash: rec.sourceHash,
             paragraphCount: rec.paragraphs.length
+          },
+          {
+            recordId: emailRec.recordId,
+            title: emailRec.title,
+            sourceType: emailRec.sourceType,
+            sourceHash: emailRec.sourceHash,
+            paragraphCount: emailRec.paragraphs.length
           }
         ],
         noResponsiveRecordsDetermination: null,
@@ -1606,8 +1650,8 @@ function seedStandaloneCases(): SeedResult {
         isDemo: true,
         demoSeedId: 'demo-incident-hold'
       },
-      records: [rec],
-      findings: scanStandalonePii(rec),
+      records: [rec, emailRec],
+      findings: [...scanStandalonePii(rec), ...scanStandalonePii(emailRec)],
       redactions: [
         {
           id: 'red-demo-hold-1',
@@ -1858,6 +1902,202 @@ function standaloneAiPoll(payload: Record<string, unknown>, nowIso: string): Res
   return { ok: true, data: { ...job } };
 }
 
+// ---------------------------------------------------------------------------
+// Standalone email and attachment sources (mirror of the server's preparation)
+// ---------------------------------------------------------------------------
+
+const STANDALONE_UNSUPPORTED_FILE = 'Only .eml, .txt and .html files can be imported.';
+const STANDALONE_FILE_TOO_LARGE = 'This file is larger than 2 MB.';
+
+const STANDALONE_ATTACHMENTS: Array<IssueAttachmentItem & { content: string }> = [
+  {
+    id: '700101',
+    filename: 'Dispatch notes.txt',
+    mimeType: 'text/plain',
+    size: 156,
+    created: '',
+    authorDisplayName: 'Priya Nand',
+    supported: true,
+    refusal: null,
+    content:
+      'Dispatch notes for the overnight plow run.\n\nThe operator called the dispatch desk at (555) 381-4410 after the contact.'
+  },
+  {
+    id: '700102',
+    filename: 'Scene photo.png',
+    mimeType: 'image/png',
+    size: 48_213,
+    created: '',
+    authorDisplayName: 'Marcus Hale',
+    supported: false,
+    refusal: STANDALONE_UNSUPPORTED_FILE,
+    content: ''
+  }
+];
+
+interface StandalonePrepared {
+  title: string;
+  custodianLabel?: string;
+  sourceType: ResponsiveRecord['sourceType'];
+  sourceRef: string;
+  sourceTitle?: string;
+  paragraphs: string[];
+  messages: IngestPreviewMessage[];
+  removedRepeatedParagraphs: number;
+  removedQuotedLines: number;
+  email?: ResponsiveRecord['email'];
+  attachment?: ResponsiveRecord['attachment'];
+}
+
+type StandalonePrepareResult = { ok: true; prepared: StandalonePrepared } | { ok: false; res: ResolverResult<never> };
+
+function standaloneBlocks(text: string): string[] {
+  return sanitizeText(text)
+    .replace(/\r\n?/g, '\n')
+    .split(/\n(?:[ \t]*\n)+/)
+    .map((b) => b.trim())
+    .filter((b) => b.length > 0);
+}
+
+function standaloneEmailPrepared(
+  base: Omit<StandalonePrepared, 'paragraphs' | 'messages' | 'removedRepeatedParagraphs' | 'removedQuotedLines' | 'title' | 'email'>,
+  split: ReturnType<typeof splitEmailThreadStandalone>,
+  title: string | undefined,
+  filename: string | undefined
+): StandalonePrepared {
+  let newestSubject: string | undefined;
+  for (const m of split.messages) if (m.subject !== undefined) newestSubject = m.subject;
+  return {
+    ...base,
+    title: title ?? newestSubject ?? filename ?? 'Email thread',
+    paragraphs: recordParagraphsStandalone(split),
+    messages: previewMessagesStandalone(split),
+    removedRepeatedParagraphs: split.removedRepeatedParagraphs,
+    removedQuotedLines: split.removedQuotedLines,
+    email: {
+      messageCount: split.messages.length,
+      removedRepeatedParagraphs: split.removedRepeatedParagraphs,
+      removedQuotedLines: split.removedQuotedLines
+    }
+  };
+}
+
+function standalonePrepare(source: IngestSourcePayload): StandalonePrepareResult {
+  const plain = (prepared: Omit<StandalonePrepared, 'messages' | 'removedRepeatedParagraphs' | 'removedQuotedLines'>): StandalonePrepareResult => ({
+    ok: true,
+    prepared: {
+      ...prepared,
+      messages: [{ headerParagraph: null, paragraphs: prepared.paragraphs }],
+      removedRepeatedParagraphs: 0,
+      removedQuotedLines: 0
+    }
+  });
+  if (source.type === 'STRUCTURED_PASTE') {
+    return plain({
+      title: source.title.trim(),
+      ...(source.custodianLabel?.trim() ? { custodianLabel: source.custodianLabel.trim() } : {}),
+      sourceType: 'STRUCTURED_PASTE',
+      sourceRef: `paste:${Date.now()}`,
+      paragraphs: standaloneBlocks(source.rawText)
+    });
+  }
+  if (source.type === 'EMAIL_PASTE') {
+    if (utf8ByteLength(source.rawText) > MAX_SOURCE_FILE_BYTES) {
+      return {
+        ok: false,
+        res: {
+          ok: false,
+          errorCode: 'SOURCE_TOO_LARGE',
+          message: source.format === 'EML' ? STANDALONE_FILE_TOO_LARGE : 'The pasted email is larger than 2 MB.'
+        }
+      };
+    }
+    const split =
+      source.format === 'EML'
+        ? (() => {
+            const eml = readEmlStandalone(source.rawText);
+            return splitEmailThreadStandalone(eml.body, eml.fields);
+          })()
+        : splitEmailThreadStandalone(source.rawText);
+    return {
+      ok: true,
+      prepared: standaloneEmailPrepared({ sourceType: 'EMAIL_PASTE', sourceRef: 'email:paste' }, split, source.title, source.filename)
+    };
+  }
+  if (source.type === 'JIRA_ATTACHMENT') {
+    const key = source.sourceIssueKey.trim().toUpperCase();
+    const file = STANDALONE_ATTACHMENTS.find((a) => a.id === source.attachmentId);
+    if (!file) {
+      return { ok: false, res: { ok: false, errorCode: 'ATTACHMENT_NOT_FOUND', message: 'The attachment is not on that issue.' } };
+    }
+    if (!file.supported) {
+      return { ok: false, res: { ok: false, errorCode: 'UNSUPPORTED_FILE_TYPE', message: STANDALONE_UNSUPPORTED_FILE } };
+    }
+    const base = {
+      sourceType: 'JIRA_ATTACHMENT' as const,
+      sourceRef: `attachment:${file.id}`,
+      sourceTitle: file.filename,
+      custodianLabel: `Jira issue ${key}`,
+      attachment: { id: file.id, filename: file.filename, mimeType: file.mimeType, size: file.size, sourceIssueKey: key }
+    };
+    if (/\.eml$/i.test(file.filename)) {
+      const eml = readEmlStandalone(file.content);
+      return { ok: true, prepared: standaloneEmailPrepared(base, splitEmailThreadStandalone(eml.body, eml.fields), source.title, file.filename) };
+    }
+    return plain({ ...base, title: source.title ?? file.filename, paragraphs: standaloneBlocks(file.content) });
+  }
+  if (source.type === 'JIRA_ISSUE_THREAD') {
+    const srcKey = source.sourceIssueKey.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(srcKey)) {
+      return {
+        ok: false,
+        res: { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Invalid sourceIssueKey: expected format like OPS-42.' }
+      };
+    }
+    return plain({
+      title: `${srcKey}: Custodian thread export`,
+      custodianLabel: `Jira issue ${srcKey}`,
+      sourceType: 'JIRA_ISSUE_THREAD',
+      sourceRef: srcKey,
+      paragraphs: standaloneBlocks(
+        [
+          `Custodian discussion summary imported from ${srcKey}.`,
+          '[Comment by Alex Rivera] Verified responsive inspection memo and contact j.miller@cityworks.example.'
+        ].join('\n\n')
+      )
+    });
+  }
+  if (!STANDALONE_STATE.confluence.available) {
+    return { ok: false, res: { ok: false, errorCode: 'CONFLUENCE_UNAVAILABLE', message: 'Confluence is not connected on this site.' } };
+  }
+  const page = STANDALONE_PAGES.find((p) => p.id === source.pageId);
+  if (!page) {
+    return { ok: false, res: { ok: false, errorCode: 'CONFLUENCE_REQUEST_FAILED', message: 'Confluence page not found.' } };
+  }
+  return plain({ title: page.title, sourceType: 'CONFLUENCE_PAGE', sourceRef: page.id, paragraphs: standaloneBlocks(page.paragraphs.join('\n\n')) });
+}
+
+/** The record cap and empty check, applied to the paragraphs exactly as saving would. */
+function standaloneCheckRecord(paragraphs: readonly string[]): ResolverResult<never> | null {
+  const actualBytes = utf8ByteLength(paragraphs.join('\n\n'));
+  if (actualBytes > MAX_RECORD_BYTES) {
+    return {
+      ok: false,
+      errorCode: 'RECORD_EXCEEDS_100KB_LIMIT',
+      message: `The record is ${actualBytes} bytes; the limit is ${MAX_RECORD_BYTES} bytes.`,
+      details: { actualBytes, maxBytes: MAX_RECORD_BYTES }
+    };
+  }
+  if (paragraphs.length === 0) return { ok: false, errorCode: 'EMPTY_RECORD', message: 'The record has no text to import.' };
+  return null;
+}
+
+function standaloneViewerRefusal(): ResolverResult<never> | null {
+  return readSearchParams().get('viewer') === 'true'
+    ? { ok: false, errorCode: 'INSUFFICIENT_PERMISSION', message: 'You do not have the Jira permissions this action needs.' }
+    : null;
+}
+
 function handleStandaloneResolver<T>(
   key: string,
   payload: Record<string, unknown>
@@ -2026,79 +2266,31 @@ function handleStandaloneResolver<T>(
         return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Ingestion source is required.' };
       }
 
-      let title = '';
-      let custodianLabel: string | undefined;
-      let sourceRef = '';
-      let rawText = '';
-
-      if (source.type === 'STRUCTURED_PASTE') {
-        title = source.title.trim();
-        custodianLabel = source.custodianLabel?.trim() || undefined;
-        rawText = source.rawText;
-        sourceRef = `paste:${Date.now()}`;
-      } else if (source.type === 'JIRA_ISSUE_THREAD') {
-        const srcKey = source.sourceIssueKey.trim().toUpperCase();
-        if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(srcKey)) {
-          return {
-            ok: false,
-            errorCode: 'INVALID_PAYLOAD',
-            message: 'Invalid sourceIssueKey: expected format like OPS-42.'
-          };
-        }
-        title = `${srcKey}: Custodian thread export`;
-        custodianLabel = `Jira issue ${srcKey}`;
-        sourceRef = srcKey;
-        rawText = [
-          `Custodian discussion summary imported from ${srcKey}.`,
-          '[Comment by Alex Rivera] Verified responsive inspection memo and contact j.miller@cityworks.example.'
-        ].join('\n\n');
-      } else {
-        if (!STANDALONE_STATE.confluence.available) {
-          return {
-            ok: false,
-            errorCode: 'CONFLUENCE_UNAVAILABLE',
-            message: 'Confluence is not connected on this site.'
-          };
-        }
-        const page = STANDALONE_PAGES.find((p) => p.id === source.pageId);
-        if (!page) {
-          return { ok: false, errorCode: 'CONFLUENCE_REQUEST_FAILED', message: 'Confluence page not found.' };
-        }
-        title = page.title;
-        sourceRef = page.id;
-        rawText = page.paragraphs.join('\n\n');
-      }
-
-      const actualBytes = utf8ByteLength(rawText);
-      if (actualBytes > MAX_RECORD_BYTES) {
-        return {
-          ok: false,
-          errorCode: 'RECORD_EXCEEDS_100KB_LIMIT',
-          message: `The record is ${actualBytes} bytes; the limit is ${MAX_RECORD_BYTES} bytes.`,
-          details: { actualBytes, maxBytes: MAX_RECORD_BYTES }
-        };
-      }
-
-      const blocks = sanitizeText(rawText)
-        .replace(/\r\n?/g, '\n')
-        .split(/\n(?:[ \t]*\n)+/)
-        .map((b) => b.trim())
-        .filter((b) => b.length > 0);
-      if (blocks.length === 0) {
-        return { ok: false, errorCode: 'EMPTY_RECORD', message: 'The record has no text to import.' };
-      }
+      const viewerRefusal = standaloneViewerRefusal();
+      if (viewerRefusal) return viewerRefusal;
+      const prep = standalonePrepare(source);
+      if (!prep.ok) return prep.res;
+      const prepared = prep.prepared;
+      const recordCheck = standaloneCheckRecord(prepared.paragraphs);
+      if (recordCheck) return recordCheck;
 
       const recordId = `rec-${Date.now().toString(36)}-${check.data.records.length + 1}`;
-      const record = buildRecordFromParagraphs(
+      const built = buildRecordFromParagraphs(
         issueKey,
         recordId,
-        title || 'Ingested record',
-        custodianLabel,
-        source.type,
-        sourceRef,
-        blocks,
+        prepared.title || 'Ingested record',
+        prepared.custodianLabel,
+        prepared.sourceType,
+        prepared.sourceRef,
+        prepared.paragraphs,
         nowIso
       );
+      const record: ResponsiveRecord = {
+        ...built,
+        ...(prepared.sourceTitle ? { sourceTitle: prepared.sourceTitle } : {}),
+        ...(prepared.attachment ? { attachment: prepared.attachment } : {}),
+        ...(prepared.email ? { email: prepared.email } : {})
+      };
       const findings = scanStandalonePii(record);
       check.data.records = [...check.data.records, record];
       check.data.findings = [...check.data.findings, ...findings];
@@ -2127,6 +2319,41 @@ function handleStandaloneResolver<T>(
         view: toBundleView(check.data)
       };
       return { ok: true, data: res as T };
+    }
+
+    case 'previewIngestSource': {
+      const viewerRefusal = standaloneViewerRefusal();
+      if (viewerRefusal) return viewerRefusal;
+      const issueKey = String(payload.issueKey ?? '');
+      if (!STANDALONE_STATE.cases.has(issueKey)) {
+        return { ok: false, errorCode: 'CASE_NOT_FOUND', message: 'No public records case is tracked for this issue.' };
+      }
+      const source = payload.source as IngestSourcePayload | undefined;
+      if (!source) return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Ingestion source is required.' };
+      const prep = standalonePrepare(source);
+      if (!prep.ok) return prep.res;
+      const recordCheck = standaloneCheckRecord(prep.prepared.paragraphs);
+      if (recordCheck) return recordCheck;
+      const preview: IngestPreview = {
+        title: prep.prepared.title,
+        messages: prep.prepared.messages,
+        removedRepeatedParagraphs: prep.prepared.removedRepeatedParagraphs,
+        removedQuotedLines: prep.prepared.removedQuotedLines,
+        normalizedBytes: utf8ByteLength(prep.prepared.paragraphs.join('\n\n')),
+        paragraphCount: prep.prepared.paragraphs.length
+      };
+      return { ok: true, data: preview as T };
+    }
+
+    case 'listIssueAttachments': {
+      const viewerRefusal = standaloneViewerRefusal();
+      if (viewerRefusal) return viewerRefusal;
+      const sourceKey = String(payload.sourceIssueKey ?? '').trim().toUpperCase();
+      if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(sourceKey)) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Invalid sourceIssueKey: malformed.' };
+      }
+      const items: IssueAttachmentItem[] = STANDALONE_ATTACHMENTS.map(({ content: _content, ...item }) => ({ ...item }));
+      return { ok: true, data: { items } as T };
     }
 
     case 'rescanPii': {

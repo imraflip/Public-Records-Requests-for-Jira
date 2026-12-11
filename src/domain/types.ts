@@ -62,7 +62,23 @@ export type ExemptionCode =
 // Records
 // ---------------------------------------------------------------------------
 
-export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE';
+export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE' | 'EMAIL_PASTE' | 'JIRA_ATTACHMENT';
+
+/** Provenance of a record read from a Jira issue attachment. */
+export interface RecordAttachment {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  sourceIssueKey: string;
+}
+
+/** How an email thread was reduced before it became paragraphs. */
+export interface RecordEmailSummary {
+  messageCount: number;
+  removedRepeatedParagraphs: number;
+  removedQuotedLines: number;
+}
 
 export interface Paragraph {
   /** Immutable paragraph anchor, e.g. P-01. */
@@ -87,6 +103,8 @@ export interface ResponsiveRecord {
   byteLength: number;
   sourceHash: string;
   paragraphs: Paragraph[];
+  attachment?: RecordAttachment;
+  email?: RecordEmailSummary;
 }
 
 export interface RecordSummary {

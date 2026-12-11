@@ -33,6 +33,10 @@ function sourceTypeLabel(type: ResponsiveRecord['sourceType']): string {
       return 'Jira Thread';
     case 'STRUCTURED_PASTE':
       return 'Paste';
+    case 'EMAIL_PASTE':
+      return 'Email';
+    case 'JIRA_ATTACHMENT':
+      return 'Attachment';
   }
 }
 

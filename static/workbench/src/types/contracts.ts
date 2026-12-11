@@ -24,7 +24,21 @@ export type ExemptionCode =
   | 'b(7)(E)'
   | 'STATE-PII';
 
-export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE';
+export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_PASTE' | 'EMAIL_PASTE' | 'JIRA_ATTACHMENT';
+
+export interface RecordAttachment {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  sourceIssueKey: string;
+}
+
+export interface RecordEmailSummary {
+  messageCount: number;
+  removedRepeatedParagraphs: number;
+  removedQuotedLines: number;
+}
 
 export type PiiType = 'SSN' | 'PAYMENT_CARD' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
 export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED' | 'COVERED_BY_REDACTION';
@@ -150,6 +164,8 @@ export interface ResponsiveRecord {
   byteLength: number;
   sourceHash: string;
   paragraphs: Paragraph[];
+  attachment?: RecordAttachment;
+  email?: RecordEmailSummary;
 }
 
 export interface RecordSummary {
@@ -452,8 +468,51 @@ export type ResolverResult<T> =
 
 export type IngestSourcePayload =
   | { type: 'STRUCTURED_PASTE'; title: string; custodianLabel?: string; rawText: string }
+  | { type: 'EMAIL_PASTE'; title?: string; rawText: string; format: 'PASTE' | 'EML'; filename?: string }
   | { type: 'JIRA_ISSUE_THREAD'; sourceIssueKey: string }
+  | { type: 'JIRA_ATTACHMENT'; sourceIssueKey: string; attachmentId: string; title?: string }
   | { type: 'CONFLUENCE_PAGE'; pageId: string };
+
+/** One preview card: an email message, or the whole text of a plain file. */
+export interface IngestPreviewMessage {
+  from?: string;
+  to?: string;
+  cc?: string;
+  sent?: string;
+  subject?: string;
+  /** The saved header paragraph (`Message 1 | From: ...`); null for sources that are not email. */
+  headerParagraph: string | null;
+  paragraphs: string[];
+}
+
+export interface IngestPreview {
+  title: string;
+  messages: IngestPreviewMessage[];
+  removedRepeatedParagraphs: number;
+  removedQuotedLines: number;
+  normalizedBytes: number;
+  paragraphCount: number;
+}
+
+export interface IssueAttachmentItem {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  created: string;
+  authorDisplayName: string;
+  supported: boolean;
+  /** Why the file cannot be imported; null when it can. */
+  refusal: string | null;
+}
+
+/** Largest attachment, dropped `.eml` or pasted email the server reads. */
+export const MAX_SOURCE_FILE_BYTES = 2_097_152;
+/**
+ * Largest text the browser sends in one call: a resolver request is capped at 500 KB,
+ * so a bigger dropped file must be attached to the issue and imported from there.
+ */
+export const MAX_BROWSER_SEND_BYTES = 450_000;
 
 export interface CreateCasePayload {
   mode: 'CREATE_ISSUE' | 'EXISTING_ISSUE';

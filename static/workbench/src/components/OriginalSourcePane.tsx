@@ -22,6 +22,7 @@ import {
 import { PrrIcon } from './Icons';
 import { AI_DISCLAIMER, isAiSuggestion, isSampleProposal, pendingChipLabel, pendingProposalLabel } from '../utils/proposalLabels';
 import { aiDroppedLines, refusalNoteLines } from '../utils/refusalNote';
+import { recordSourceLabel } from '../utils/emailPreviewText';
 
 export interface NonVerbatimFeedback {
   paragraphId: string;
@@ -343,6 +344,7 @@ export function OriginalSourcePane({
             <span>
               <strong>{record.title}</strong>
             </span>
+            {recordSourceLabel(record) ? <span data-testid="record-source-label">{recordSourceLabel(record)}</span> : null}
             {record.custodianLabel ? <span>Custodian: {record.custodianLabel}</span> : null}
             <span className="prr-mono">{record.byteLength.toLocaleString()} bytes</span>
           </div>

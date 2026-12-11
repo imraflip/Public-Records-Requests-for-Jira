@@ -23,7 +23,14 @@ import {
   transitionCaseStatus,
   untrackCase
 } from './services/caseService';
-import { ingestRecord, listConfluenceSpaces, rescanPii, searchConfluencePages } from './services/ingestionService';
+import {
+  ingestRecord,
+  listConfluenceSpaces,
+  listIssueAttachments,
+  previewIngestSource,
+  rescanPii,
+  searchConfluencePages
+} from './services/ingestionService';
 import { resetDemo, seedRealisticDemo } from './services/demoSeeder';
 import { getAiReviewJob, startAiReview } from './services/aiReviewService';
 import { attachClosureGate, getGateAttachPlan, removeClosureGate } from './services/gateAttachService';
@@ -68,6 +75,8 @@ resolver.define('createCase', wrap(createCase));
 resolver.define('getCaseBundle', wrap(getCaseBundle));
 resolver.define('getCaseSummary', wrap(getCaseSummary));
 resolver.define('ingestRecord', wrap(ingestRecord));
+resolver.define('previewIngestSource', wrap(previewIngestSource));
+resolver.define('listIssueAttachments', wrap(listIssueAttachments));
 resolver.define('rescanPii', wrap(rescanPii));
 resolver.define('searchConfluencePages', wrap(searchConfluencePages));
 resolver.define('listConfluenceSpaces', wrap(listConfluenceSpaces));

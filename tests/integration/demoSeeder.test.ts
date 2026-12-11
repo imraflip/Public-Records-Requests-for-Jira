@@ -8,6 +8,7 @@ import { type ActorContext, createCase, createManualRedaction, getCaseBundle, si
 import { ingestRecord } from '../../src/services/ingestionService';
 import {
   DEMO_ARCHIVED_COMMENT,
+  DEMO_EMAIL_THREAD,
   DEMO_EXTENSION_BASIS,
   DEMO_HOLD_REASON,
   DEMO_LIVE_REVIEW_PARAGRAPH,
@@ -213,6 +214,39 @@ describe('seedRealisticDemo', () => {
     const gates = data(await run(simulateClosureGate as Fn, { issueKey: key }));
     const failing = gates.gates.filter((g: { passed: boolean }) => !g.passed).map((g: { id: string }) => g.id);
     expect(failing).toEqual(expect.arrayContaining(['NO_ACTIVE_HOLD', 'PII_RADAR_RESOLVED', 'PROPOSALS_DECIDED']));
+  });
+
+  it('adds a sample email record to the hold case through the paste-an-email path, with real PII hits', async () => {
+    const result = await seed();
+    const key = keyOf(result, 'demo-incident-hold');
+    const view = data(await run(getCaseBundle as Fn, { issueKey: key }));
+    expect(view.records).toHaveLength(2);
+    const email = view.records[1];
+    expect(email).toMatchObject({
+      title: 'Email thread: Plow 14 trailer contact',
+      sourceType: 'EMAIL_PASTE',
+      sourceRef: 'email:paste',
+      email: { messageCount: 3, removedRepeatedParagraphs: 1, removedQuotedLines: 0 }
+    });
+    expect(view.case.records.map((r: { sourceType: string }) => r.sourceType)).toEqual(['STRUCTURED_PASTE', 'EMAIL_PASTE']);
+    const texts = email.paragraphs.map((p: { text: string }) => p.text);
+    expect(texts.filter((t: string) => t.slice(0, 8) === 'Message ')).toEqual([
+      'Message 1 | From: Priya Nand, Dispatch | To: Marcus Hale, Fleet Manager | Date: Tuesday 6:42 AM | Subject: Plow 14 trailer contact',
+      'Message 2 | From: Marcus Hale, Fleet Manager | To: Dana Ortiz, Risk Management Office | Date: Tuesday 9:15 AM | Subject: RE: Plow 14 trailer contact',
+      'Message 3'
+    ]);
+    expect(texts.join('\n')).not.toContain('Original Message');
+    const hits = view.findings.filter((f: { recordId: string }) => f.recordId === email.recordId);
+    expect(hits.map((f: { piiType: string; exactQuote: string; status: string }) => [f.piiType, f.exactQuote, f.status]).sort()).toEqual([
+      ['EMAIL', 'claims.desk@cityworks.example', 'DETECTED'],
+      ['PHONE', '(555) 381-4410', 'DETECTED']
+    ]);
+    for (const f of hits) expect(email.paragraphs.find((p: { id: string }) => p.id === f.paragraphId).text.slice(f.startOffset, f.endOffset)).toBe(f.exactQuote);
+
+    // The same text pasted by an officer becomes the same paragraphs.
+    const rev = data(await run(createCase as Fn, { mode: 'EXISTING_ISSUE', issueKey: (forge.addIssue('PRR-600', 'Officer paste'), 'PRR-600'), requestTitle: 'Officer paste' })).revision;
+    const pasted = data(await run(ingestRecord as Fn, { issueKey: 'PRR-600', expectedCaseRevision: rev, source: { type: 'EMAIL_PASTE', format: 'PASTE', rawText: DEMO_EMAIL_THREAD } }));
+    expect(pasted.view.records[0].paragraphs.map((p: { text: string }) => p.text)).toEqual(texts);
   });
 
   it('recreates a demo whose Jira issue was deleted', async () => {

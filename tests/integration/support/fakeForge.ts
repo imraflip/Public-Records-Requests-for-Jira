@@ -163,11 +163,15 @@ export interface FakeRequest {
   query: URLSearchParams;
   url: string;
   body: unknown;
+  /** The fetch `redirect` mode the caller asked for, if any. */
+  redirect?: string;
 }
 
 export interface FakeReply {
   status: number;
   body?: unknown;
+  /** Raw response bytes (attachment content); `body` is ignored when set. */
+  raw?: Uint8Array;
 }
 
 type Handler = (req: FakeRequest, match: RegExpExecArray) => FakeReply | Promise<FakeReply>;
@@ -191,11 +195,15 @@ function response(reply: FakeReply) {
       if (reply.body === undefined) throw new SyntaxError('Unexpected end of JSON input');
       return clone(reply.body);
     },
-    text: async () => (reply.body === undefined ? '' : JSON.stringify(reply.body))
+    text: async () => (reply.raw !== undefined ? new TextDecoder().decode(reply.raw) : reply.body === undefined ? '' : JSON.stringify(reply.body)),
+    arrayBuffer: async () => {
+      const bytes = reply.raw ?? new TextEncoder().encode(reply.body === undefined ? '' : JSON.stringify(reply.body));
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    }
   };
 }
 
-async function dispatch(product: Product, r: { value: string }, init?: { method?: string; body?: unknown }) {
+async function dispatch(product: Product, r: { value: string }, init?: { method?: string; body?: unknown; redirect?: string }) {
   if (typeof r !== 'object' || r === null || typeof r.value !== 'string') throw new Error('requests must use a route');
   const url = r.value;
   const q = url.indexOf('?');
@@ -206,7 +214,8 @@ async function dispatch(product: Product, r: { value: string }, init?: { method?
     path,
     query: new URLSearchParams(q === -1 ? '' : url.slice(q + 1)),
     url,
-    body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+    body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+    ...(init?.redirect !== undefined ? { redirect: init.redirect } : {})
   };
   httpCalls.push(req);
   if (product === 'confluence' && httpFaults.confluenceThrows) throw new Error('Confluence is not installed on this site');
@@ -219,7 +228,7 @@ async function dispatch(product: Product, r: { value: string }, init?: { method?
 }
 
 const userClient = {
-  requestJira: (r: { value: string }, init?: { method?: string; body?: unknown }) => dispatch('jira', r, init),
+  requestJira: (r: { value: string }, init?: { method?: string; body?: unknown; redirect?: string }) => dispatch('jira', r, init),
   requestConfluence: (r: { value: string }, init?: { method?: string; body?: unknown }) => dispatch('confluence', r, init)
 };
 
@@ -250,6 +259,21 @@ export interface FakeIssue {
   comments: Array<{ id: string; author: Record<string, unknown>; created: string; body: unknown }>;
   /** Status category key: new, indeterminate or done. */
   statusCategory?: string;
+  attachments?: FakeAttachment[];
+}
+
+export interface FakeAttachment {
+  id: string;
+  filename: string;
+  mimeType: string;
+  content: string | Uint8Array;
+  /** Size Jira reports in the metadata; defaults to the content length. */
+  size?: number;
+  authorDisplayName?: string;
+}
+
+function attachmentBytes(a: FakeAttachment): Uint8Array {
+  return typeof a.content === 'string' ? new TextEncoder().encode(a.content) : a.content;
 }
 
 export const site = {
@@ -280,7 +304,11 @@ export const site = {
   /** `_links` returned by POST /wiki/api/v2/pages; `webui: null` means the real page path. */
   pageCreateLinks: { base: 'https://example.invalid/wiki', webui: null } as { base: string; webui: string | null },
   /** Status for POST comment (201 creates the comment). */
-  commentStatus: 201
+  commentStatus: 201,
+  /** Issues the signed-in user cannot browse: issue and attachment reads answer 404. */
+  hiddenIssues: new Set<string>(),
+  /** When set, attachment content answers 303 to another host instead of the bytes. */
+  attachmentRedirect: false
 };
 
 function issueTypesFor(kind: 'createmeta' | 'project') {
@@ -318,7 +346,7 @@ function installDefaultSite(): void {
   });
   on('jira', 'GET', /^\/rest\/api\/3\/issue\/([A-Z][A-Z0-9_]+-\d+)$/, (_req, m) => {
     const issue = site.issues.get(m[1]!);
-    if (issue === undefined) return { status: 404, body: { errorMessages: ['Issue does not exist'] } };
+    if (issue === undefined || site.hiddenIssues.has(m[1]!)) return { status: 404, body: { errorMessages: ['Issue does not exist'] } };
     return {
       status: 200,
       body: {
@@ -331,7 +359,17 @@ function installDefaultSite(): void {
           project: { key: issue.projectKey, avatarUrls: { '48x48': 'https://example.invalid/avatar.png' } },
           reporter: { displayName: 'Reporter', emailAddress: 'reporter@example.invalid', avatarUrls: { '48x48': 'https://example.invalid/a.png' } },
           created: 'created-at',
-          status: { name: 'Status', statusCategory: { key: issue.statusCategory ?? 'new' } }
+          status: { name: 'Status', statusCategory: { key: issue.statusCategory ?? 'new' } },
+          attachment: (issue.attachments ?? []).map((a) => ({
+            self: 'https://example.invalid/rest/api/3/attachment/' + a.id,
+            id: a.id,
+            filename: a.filename,
+            author: { displayName: a.authorDisplayName ?? 'Uploader', emailAddress: 'uploader@example.invalid', avatarUrls: { '48x48': 'https://example.invalid/u.png' } },
+            created: 'attached-at',
+            size: a.size ?? attachmentBytes(a).byteLength,
+            mimeType: a.mimeType,
+            content: 'https://example.invalid/rest/api/3/attachment/content/' + a.id
+          }))
         }
       }
     };
@@ -375,6 +413,16 @@ function installDefaultSite(): void {
       if (target?.to.statusCategory !== undefined) issue.statusCategory = target.to.statusCategory.key;
     }
     return reply;
+  });
+  on('jira', 'GET', /^\/rest\/api\/3\/attachment\/content\/(\d+)$/, (_req, m) => {
+    for (const issue of site.issues.values()) {
+      const found = (issue.attachments ?? []).find((a) => a.id === m[1]);
+      if (found === undefined) continue;
+      if (site.hiddenIssues.has(issue.key)) return { status: 404, body: { errorMessages: ['not found'] } };
+      if (site.attachmentRedirect) return { status: 303, body: { location: 'https://api.media.atlassian.com/file/x/binary' } };
+      return { status: 200, raw: attachmentBytes(found) };
+    }
+    return { status: 404, body: { errorMessages: ['not found'] } };
   });
   on('jira', 'GET', /^\/rest\/api\/3\/mypermissions$/, (req) => permsFor(req));
   on('jira', 'GET', /^\/rest\/api\/3\/myself$/, () => ({
@@ -496,6 +544,8 @@ export const forge = {
     site.pageCreateStatus = 200;
     site.pageCreateLinks = { base: 'https://example.invalid/wiki', webui: null };
     site.commentStatus = 201;
+    site.hiddenIssues.clear();
+    site.attachmentRedirect = false;
     installDefaultSite();
   },
   /** Adds an issue to the fake site without going through the API. */

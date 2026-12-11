@@ -315,6 +315,68 @@ export async function getIssueThread(issueKey: string): Promise<IssueThread> {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+export interface IssueAttachmentMeta {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  created: string;
+  authorDisplayName: string;
+}
+
+function toAttachment(raw: unknown): IssueAttachmentMeta | null {
+  const a = asRecord(raw);
+  if (a === null) return null;
+  const id = typeof a.id === 'number' ? String(a.id) : asString(a.id);
+  const filename = asString(a.filename);
+  if (id === null || id.length === 0 || filename === null) return null;
+  const displayName = asString(asRecord(a.author)?.displayName);
+  return {
+    id,
+    filename,
+    mimeType: asString(a.mimeType) ?? '',
+    size: typeof a.size === 'number' && Number.isFinite(a.size) ? a.size : 0,
+    created: asString(a.created) ?? '',
+    authorDisplayName: displayName !== null && displayName.trim().length > 0 ? displayName : 'Unknown user'
+  };
+}
+
+/** The issue's attachments, read as the user (an issue they cannot browse is refused). */
+export async function listIssueAttachments(issueKey: string): Promise<IssueAttachmentMeta[]> {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}?fields=attachment`, { headers: ACCEPT_HEADERS });
+  if (isDenied(res.status)) throw notAccessible(res.status);
+  if (!res.ok) throw failed(res.status, 'read the issue attachments');
+  const fields = asRecord(asRecord(await readJson(res))?.fields);
+  const out: IssueAttachmentMeta[] = [];
+  for (const raw of asArray(fields?.attachment) ?? []) {
+    const a = toAttachment(raw);
+    if (a !== null) out.push(a);
+  }
+  return out;
+}
+
+/**
+ * Downloads an attachment's bytes as the user. `redirect=false` makes Jira answer with the
+ * content itself, and the request never follows a redirect: a redirect would lead to
+ * another host, which this app never contacts.
+ */
+export async function getAttachmentContent(attachmentId: string): Promise<Uint8Array> {
+  const res = await api.asUser().requestJira(route`/rest/api/3/attachment/content/${attachmentId}?redirect=false`, {
+    headers: { Accept: '*/*' },
+    redirect: 'manual'
+  });
+  if (res.status >= 300 && res.status < 400) {
+    throw new IntegrationError('JIRA_REQUEST_FAILED', 'Jira offered the attachment only through a redirect, which this app does not follow.', res.status);
+  }
+  if (isDenied(res.status)) throw notAccessible(res.status);
+  if (!res.ok) throw failed(res.status, 'download the attachment');
+  return new Uint8Array(await res.arrayBuffer());
+}
+
 export async function deleteIssue(issueKey: string): Promise<'DELETED' | 'FORBIDDEN' | 'NOT_FOUND'> {
   const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}`, { method: 'DELETE', headers: ACCEPT_HEADERS });
   if (res.status === 204 || res.status === 200) return 'DELETED';

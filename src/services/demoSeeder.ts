@@ -48,6 +48,7 @@ import {
   resolveCaseTimeZone,
   todayFor
 } from './caseService';
+import { normalizePrepared, prepareSource } from './ingestionService';
 
 // ---------------------------------------------------------------------------
 // Synthetic scenario content
@@ -78,6 +79,12 @@ interface DemoRedactionSpec {
   rationale: string;
 }
 
+interface DemoEmailRecord {
+  title: string;
+  /** A pasted reply chain, newest message first, as an officer would paste it. */
+  rawText: string;
+}
+
 interface DemoScenario {
   seedId: DemoSeedId;
   requestTitle: string;
@@ -88,6 +95,8 @@ interface DemoScenario {
   paragraphs: readonly string[];
   upheld: readonly DemoRedactionSpec[];
   pending: readonly DemoRedactionSpec[];
+  /** A second record saved through the paste-an-email path. */
+  emailRecord?: DemoEmailRecord;
 }
 
 /** Deep-freezes a scenario so its synthetic content cannot change at runtime. */
@@ -96,7 +105,8 @@ function defineScenario(s: DemoScenario): DemoScenario {
     ...s,
     paragraphs: Object.freeze([...s.paragraphs]),
     upheld: Object.freeze(s.upheld.map((r) => Object.freeze({ ...r }))),
-    pending: Object.freeze(s.pending.map((r) => Object.freeze({ ...r })))
+    pending: Object.freeze(s.pending.map((r) => Object.freeze({ ...r }))),
+    ...(s.emailRecord !== undefined ? { emailRecord: Object.freeze({ ...s.emailRecord }) } : {})
   });
 }
 
@@ -156,6 +166,24 @@ const BRIDGE_SCENARIO = defineScenario({
   ]
 });
 
+/**
+ * Three-message reply chain (dispatcher, fleet manager, risk office), newest first. The
+ * fleet manager repeats the dispatcher's first paragraph, so one repeat is removed. It holds
+ * one email address and one phone number for the PII Radar.
+ */
+export const DEMO_EMAIL_THREAD = [
+  'Thanks, both. Risk will open a claim file for the trailer owner and keep the operator interview notes with it until the review is complete.',
+  'Please send any further photographs to claims.desk@cityworks.example so they stay with the claim.',
+  '-----Original Message-----',
+  'From: Marcus Hale, Fleet Manager\nSent: Tuesday 9:15 AM\nTo: Dana Ortiz, Risk Management Office\nSubject: RE: Plow 14 trailer contact',
+  'Dana, plow 14 is out of service until the mirror bracket is replaced. The operator had worked a double shift before the call.',
+  'Dispatch confirmed the contact at 2:10 AM on the Route 9 run.',
+  '-----Original Message-----',
+  'From: Priya Nand, Dispatch\nSent: Tuesday 6:42 AM\nTo: Marcus Hale, Fleet Manager\nSubject: Plow 14 trailer contact',
+  'Dispatch confirmed the contact at 2:10 AM on the Route 9 run.',
+  'The operator called the dispatch desk at (555) 381-4410 right after the contact and stayed on scene until the trailer owner arrived.'
+].join('\n\n');
+
 const HOLD_SCENARIO = defineScenario({
   seedId: 'demo-incident-hold',
   requestTitle: 'Public Works Fleet Incident Memo & Dispatch Log',
@@ -176,7 +204,11 @@ const HOLD_SCENARIO = defineScenario({
       exemptionCode: 'b(5)',
       rationale: 'Draft supervisory conclusion that remains predecisional and deliberative.'
     }
-  ]
+  ],
+  emailRecord: {
+    title: 'Email thread: Plow 14 trailer contact',
+    rawText: DEMO_EMAIL_THREAD
+  }
 });
 
 export const DEMO_HOLD_REASON = 'Awaiting requester clarification of date range';
@@ -262,12 +294,32 @@ function demoRedaction(
   return item;
 }
 
+/** The scenario's sample email, prepared and normalized exactly like a pasted email. */
+async function demoEmailRecord(issueKey: string, scenario: DemoScenario, actor: ActorContext): Promise<ResponsiveRecord | null> {
+  if (scenario.emailRecord === undefined) return null;
+  const prepared = await prepareSource({ type: 'EMAIL_PASTE', title: scenario.emailRecord.title, rawText: scenario.emailRecord.rawText, format: 'PASTE' });
+  const recordId = deriveRecordId({ issueKey, sourceType: prepared.sourceType, sourceRef: prepared.sourceRef, importedAt: actor.nowIso });
+  return normalizePrepared(prepared, { recordId, issueKey, actor });
+}
+
+function recordSummary(record: ResponsiveRecord): PrrCase['records'][number] {
+  return {
+    recordId: record.recordId,
+    title: record.title,
+    sourceType: record.sourceType,
+    sourceHash: record.sourceHash,
+    paragraphCount: record.paragraphs.length
+  };
+}
+
 async function buildDemoCase(run: SeedRun, scenario: DemoScenario, issueKey: string): Promise<void> {
   const { actor, hashKey } = run;
   const timeZone = await run.timeZone();
   const today = todayFor({ timeZone }, actor.nowIso);
   const receivedOn = addDays(today, scenario.receivedOffsetDays);
   const record = demoRecord(issueKey, scenario, actor);
+  const emailRecord = await demoEmailRecord(issueKey, scenario, actor);
+  const records = emailRecord === null ? [record] : [record, emailRecord];
 
   const redactions = [
     ...scenario.upheld.map((s) => demoRedaction(record, s, 'UPHELD', actor)),
@@ -275,7 +327,8 @@ async function buildDemoCase(run: SeedRun, scenario: DemoScenario, issueKey: str
   ];
   const quotes = redactions.map((r) => r.exactQuote);
   let findings: PiiFinding[] = scanRecord(record);
-  for (const r of redactions) assertNoQuoteLeak(r.rationale, [...quotes, ...findings.map((f) => f.exactQuote)]);
+  const emailFindings: PiiFinding[] = emailRecord === null ? [] : scanRecord(emailRecord);
+  for (const r of redactions) assertNoQuoteLeak(r.rationale, [...quotes, ...findings.map((f) => f.exactQuote), ...emailFindings.map((f) => f.exactQuote)]);
 
   let caseRecord: PrrCase = buildNewCase({
     issueKey,
@@ -290,15 +343,7 @@ async function buildDemoCase(run: SeedRun, scenario: DemoScenario, issueKey: str
     isDemo: true,
     demoSeedId: scenario.seedId
   });
-  caseRecord.records = [
-    {
-      recordId: record.recordId,
-      title: record.title,
-      sourceType: record.sourceType,
-      sourceHash: record.sourceHash,
-      paragraphCount: record.paragraphs.length
-    }
-  ];
+  caseRecord.records = records.map(recordSummary);
 
   const isPrecedent = scenario.seedId === 'demo-prior-contract-precedent';
   if (isPrecedent) {
@@ -331,12 +376,16 @@ async function buildDemoCase(run: SeedRun, scenario: DemoScenario, issueKey: str
     ? []
     : mergeConflictLedger(
         [],
-        detectConflicts({ caseKey: issueKey, records: [record], redactions, precedents: await listAllPrecedents(), nowIso: actor.nowIso, hashKey }),
+        detectConflicts({ caseKey: issueKey, records, redactions, precedents: await listAllPrecedents(), nowIso: actor.nowIso, hashKey }),
         actor.nowIso
       );
 
   await putRecordOnce(record);
   await putFindings(issueKey, record.recordId, findings, 0);
+  if (emailRecord !== null) {
+    await putRecordOnce(emailRecord);
+    await putFindings(issueKey, emailRecord.recordId, emailFindings, 0);
+  }
   if (redactions.length > 0) await putRedactions(issueKey, record.recordId, redactions, 0);
   if (conflicts.length > 0) await putConflicts(issueKey, conflicts, 0);
   const stored = await putCase(caseRecord, null);

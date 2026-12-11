@@ -307,6 +307,15 @@ test.describe('Civic Ledger Workbench E2E (Wide Desktop & Core Workflows)', () =
     const p3 = originalPane.locator('[data-paragraph-id="P-03"]');
     await p3.getByRole('button', { name: /^Uphold$/i }).click();
 
+    // The sample email record carries its own phone and email hits.
+    await page.getByRole('tab', { name: /Record 2: Email thread/ }).click();
+    for (const id of ['P-03', 'P-08']) {
+      const paragraph = originalPane.locator(`[data-paragraph-id="${id}"]`);
+      await paragraph.getByRole('button', { name: /Convert \(b\(6\)\)/i }).click();
+      await paragraph.getByRole('button', { name: /Confirm & Uphold Redaction/i }).click();
+      await expect(paragraph.getByRole('button', { name: /Convert \(b\(6\)\)/i })).toHaveCount(0);
+    }
+
     await page.getByRole('button', { name: /Mark Ready for Release/i }).click();
     await page.getByTestId('finalize-release-btn').click();
 

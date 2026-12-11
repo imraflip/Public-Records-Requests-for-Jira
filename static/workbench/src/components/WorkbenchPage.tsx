@@ -1492,6 +1492,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
 
       <IngestRecordModal
         open={ingestOpen}
+        caseIssueKey={bundle?.case.issueKey ?? ''}
         confluence={bootstrap?.confluence ?? { available: false, reason: 'NOT_INSTALLED' }}
         busy={busy}
         errorMessage={ingestError}
