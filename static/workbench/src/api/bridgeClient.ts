@@ -5,6 +5,7 @@
  * and never masks real backend or permission errors.
  */
 import type {
+  AiReviewJob,
   CaseBundleView,
   CaseStatus,
   CaseSummaryResponse,
@@ -571,6 +572,15 @@ export const prrApi = {
 
   removeClosureGate(payload: GateChangePayload): Promise<ResolverResult<GateChangeResult>> {
     return callResolver<GateChangeResult>('removeClosureGate', { ...payload });
+  },
+
+  /** Queues an AI review of one record, or of every record when recordId is left out. */
+  startAiReview(issueKey: string, recordId?: string): Promise<ResolverResult<AiReviewJob>> {
+    return callResolver<AiReviewJob>('startAiReview', recordId === undefined ? { issueKey } : { issueKey, recordId });
+  },
+
+  getAiReviewJob(issueKey: string, jobId: string): Promise<ResolverResult<AiReviewJob>> {
+    return callResolver<AiReviewJob>('getAiReviewJob', { issueKey, jobId });
   }
 };
 
@@ -606,6 +616,8 @@ interface StandaloneState {
   gate: GateAttachment;
   gateAttached: boolean;
   gateVersion: number;
+  /** Mocked AI review jobs: each poll moves one step (`?aiReview=fail` ends in FAILED). */
+  aiJobs: Map<string, { job: AiReviewJob; polls: number; fail: boolean }>;
 }
 
 const STANDALONE_STATE: StandaloneState = {
@@ -617,7 +629,8 @@ const STANDALONE_STATE: StandaloneState = {
   conflictOncePending: false,
   gate: 'SEEN',
   gateAttached: true,
-  gateVersion: 1
+  gateVersion: 1,
+  aiJobs: new Map()
 };
 
 const STANDALONE_SPACES: ConfluenceSpace[] = [
@@ -1702,6 +1715,149 @@ function checkRevisionAndWritable(
   return { ok: true, data };
 }
 
+// ---------------------------------------------------------------------------
+// Standalone AI review mock: QUEUED, RUNNING (two groups), then DONE with 2 proposals
+// and 1 dropped quote, or FAILED with `?aiReview=fail`. Nothing is ever decided.
+// ---------------------------------------------------------------------------
+
+const STANDALONE_AI_SUGGESTIONS: ReadonlyArray<{ paragraphIndex: number; quote: string; code: ExemptionCode; rationale: string }> = [
+  {
+    paragraphIndex: 1,
+    quote: 'on medical leave after knee surgery',
+    code: 'b(6)',
+    rationale: 'Medical details about a named employee would invade personal privacy if released.'
+  },
+  {
+    paragraphIndex: 2,
+    quote: '412-55-8192',
+    code: 'b(6)',
+    rationale: 'A personal identifier whose release would expose a named person to identity theft.'
+  }
+];
+
+function standaloneAiStart(payload: Record<string, unknown>, nowIso: string): ResolverResult<AiReviewJob> {
+  if (readSearchParams().get('viewer') === 'true') {
+    return { ok: false, errorCode: 'INSUFFICIENT_PERMISSION', message: 'You do not have the Jira permissions this action needs.' };
+  }
+  const issueKey = String(payload.issueKey ?? '');
+  const data = STANDALONE_STATE.cases.get(issueKey);
+  if (!data) return { ok: false, errorCode: 'CASE_NOT_FOUND', message: 'No public records case is tracked for this issue.' };
+  if (isSealedStatus(data.case.status)) {
+    return { ok: false, errorCode: 'CASE_SEALED', message: 'This case is sealed and can no longer change.' };
+  }
+  if (data.case.status === 'READY_FOR_RELEASE') {
+    return { ok: false, errorCode: 'CASE_LOCKED_FOR_RELEASE', message: 'This case is locked for release. Move it back to review to make changes.' };
+  }
+  const mode = readSearchParams().get('aiReview');
+  if (mode === 'cap') {
+    return { ok: false, errorCode: 'AI_DAILY_CAP_REACHED', message: 'The daily AI review limit for this site is reached. Try again tomorrow.' };
+  }
+  if (mode === 'unavailable') {
+    return { ok: false, errorCode: 'AI_UNAVAILABLE', message: 'AI review is not available on this site.' };
+  }
+  for (const entry of STANDALONE_STATE.aiJobs.values()) {
+    if (entry.job.issueKey === issueKey && (entry.job.status === 'QUEUED' || entry.job.status === 'RUNNING')) {
+      return { ok: true, data: { ...entry.job } };
+    }
+  }
+  const recordId = typeof payload.recordId === 'string' ? payload.recordId : undefined;
+  const records = recordId === undefined ? data.records : data.records.filter((r) => r.recordId === recordId);
+  if (records.length === 0) return { ok: false, errorCode: 'RECORD_NOT_FOUND', message: 'The record is not part of this case.' };
+  const first = records[0]!;
+  const half = Math.max(1, Math.ceil(first.paragraphs.length / 2));
+  const job: AiReviewJob = {
+    jobId: `aij-${(STANDALONE_STATE.aiJobs.size + 1).toString(16).padStart(16, '0')}`,
+    issueKey,
+    recordIds: records.map((r) => r.recordId),
+    status: 'QUEUED',
+    groupsTotal: 2,
+    groupsDone: 0,
+    currentRecordId: first.recordId,
+    paragraphFrom: 1,
+    paragraphTo: half,
+    paragraphTotal: first.paragraphs.length,
+    proposed: 0,
+    dropped: 0,
+    cachedRecords: 0,
+    promptVersion: 1,
+    startedBy: 'officer-demo-1',
+    startedAt: nowIso,
+    updatedAt: nowIso
+  };
+  STANDALONE_STATE.aiJobs.set(job.jobId, { job, polls: 0, fail: mode === 'fail' });
+  return { ok: true, data: { ...job } };
+}
+
+function standaloneAiAddProposals(data: StandaloneCaseData, job: AiReviewJob, nowIso: string): void {
+  const record = data.records.find((r) => r.recordId === job.currentRecordId);
+  if (!record) return;
+  for (const s of STANDALONE_AI_SUGGESTIONS) {
+    const paragraph = record.paragraphs[s.paragraphIndex];
+    const start = paragraph ? paragraph.text.indexOf(s.quote) : -1;
+    if (!paragraph || start < 0) continue;
+    const exists = data.redactions.some(
+      (r) => r.humanDecision === 'PENDING' && r.paragraphId === paragraph.id && r.startOffset === start && r.exemptionCode === s.code
+    );
+    if (exists) continue;
+    data.redactions.push({
+      id: `red-ai-${record.recordId}-${paragraph.id.toLowerCase()}`,
+      issueKey: data.case.issueKey,
+      recordId: record.recordId,
+      paragraphId: paragraph.id,
+      exactQuote: s.quote,
+      startOffset: start,
+      endOffset: start + s.quote.length,
+      exemptionCode: s.code,
+      rationale: s.rationale,
+      source: 'AI_REVIEW',
+      humanDecision: 'PENDING',
+      proposedBy: job.startedBy,
+      proposedAt: nowIso
+    });
+    job.proposed += 1;
+  }
+  job.dropped += 1;
+  const refusals = { ...(data.refusals ?? {}) };
+  const current = refusals[record.recordId] ?? { quote: 0, other: 0 };
+  refusals[record.recordId] = { ...current, aiQuote: (current.aiQuote ?? 0) + 1 };
+  data.refusals = refusals;
+  data.case = { ...data.case, revision: data.case.revision + 1 };
+}
+
+function standaloneAiPoll(payload: Record<string, unknown>, nowIso: string): ResolverResult<AiReviewJob> {
+  if (readSearchParams().get('viewer') === 'true') {
+    return { ok: false, errorCode: 'INSUFFICIENT_PERMISSION', message: 'You do not have the Jira permissions this action needs.' };
+  }
+  const entry = STANDALONE_STATE.aiJobs.get(String(payload.jobId ?? ''));
+  if (!entry || entry.job.issueKey !== String(payload.issueKey ?? '')) {
+    return { ok: false, errorCode: 'AI_JOB_NOT_FOUND', message: 'This AI review is no longer available.' };
+  }
+  const { job } = entry;
+  if (job.status === 'DONE' || job.status === 'FAILED') return { ok: true, data: { ...job } };
+  entry.polls += 1;
+  const half = Math.max(1, Math.ceil(job.paragraphTotal / 2));
+  if (entry.polls === 1) {
+    job.status = 'RUNNING';
+  } else if (entry.polls === 2) {
+    if (entry.fail) {
+      job.status = 'FAILED';
+      job.failureCode = 'MODEL_UNAVAILABLE';
+    } else {
+      job.groupsDone = 1;
+      job.paragraphFrom = half + 1;
+      job.paragraphTo = job.paragraphTotal;
+    }
+  } else {
+    const data = STANDALONE_STATE.cases.get(job.issueKey);
+    if (data) standaloneAiAddProposals(data, job, nowIso);
+    job.groupsDone = 2;
+    job.status = 'DONE';
+    job.modelId = 'standalone-preview';
+  }
+  job.updatedAt = nowIso;
+  return { ok: true, data: { ...job } };
+}
+
 function handleStandaloneResolver<T>(
   key: string,
   payload: Record<string, unknown>
@@ -2679,6 +2835,12 @@ function handleStandaloneResolver<T>(
       const res: UntrackCaseResult = { issueKey, deletedKeys };
       return { ok: true, data: res as T };
     }
+
+    case 'startAiReview':
+      return standaloneAiStart(payload, nowIso) as ResolverResult<T>;
+
+    case 'getAiReviewJob':
+      return standaloneAiPoll(payload, nowIso) as ResolverResult<T>;
 
     case 'getGateAttachPlan':
     case 'attachClosureGate':

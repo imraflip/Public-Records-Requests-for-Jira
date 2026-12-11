@@ -114,7 +114,10 @@ export type ServiceErrorCode =
   | 'PACKET_TOO_LARGE'
   | 'RECEIPT_INTEGRITY_FAILED'
   | 'WORKFLOW_CHANGED'
-  | 'GATE_ATTACH_REFUSED';
+  | 'GATE_ATTACH_REFUSED'
+  | 'AI_DAILY_CAP_REACHED'
+  | 'AI_UNAVAILABLE'
+  | 'AI_JOB_NOT_FOUND';
 
 export class ServiceError extends Error {
   readonly code: ServiceErrorCode;

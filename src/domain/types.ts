@@ -125,8 +125,14 @@ export interface PiiFinding {
 // Redactions
 // ---------------------------------------------------------------------------
 
-/** SAMPLE_PROPOSAL marks seeded demo proposals; only the agent's own propose action creates ROVO_AGENT. */
-export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT' | 'SAMPLE_PROPOSAL';
+/**
+ * SAMPLE_PROPOSAL marks seeded demo proposals; only the agent's own propose action creates ROVO_AGENT,
+ * and only the in-app AI review creates AI_REVIEW. Both go through the shared propose guard.
+ */
+export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT' | 'SAMPLE_PROPOSAL' | 'AI_REVIEW';
+
+/** The two AI paths that may propose (never decide) a redaction. */
+export type ProposalSource = Extract<RedactionSource, 'ROVO_AGENT' | 'AI_REVIEW'>;
 export type HumanDecision = 'PENDING' | 'UPHELD' | 'REJECTED' | 'SUPERSEDED';
 
 export interface RedactionItem {
@@ -434,16 +440,91 @@ export const REFUSAL_CODES: readonly RefusalCode[] = Object.freeze([
   'PARAGRAPH_NOT_FOUND'
 ]);
 
-/** Stored at `prr:refusals:{issueKey}:{recordId}`. */
+/**
+ * Stored at `prr:refusals:{issueKey}:{recordId}`. `total` and `byCode` count the agent's
+ * refusals only; `aiDropped` counts in-app AI review drops by the same codes, so the two
+ * paths never blur.
+ */
 export interface RefusalCounter {
   total: number;
   byCode: Partial<Record<RefusalCode, number>>;
+  aiDropped?: Partial<Record<RefusalCode, number>>;
 }
 
-/** What the workbench shows per record: quote not exact (incl. empty) vs. wrong paragraph or code. */
+/**
+ * What the workbench shows per record: quote not exact (incl. empty) vs. wrong paragraph or code,
+ * for the agent (`quote`, `other`) and for the in-app AI review (`aiQuote`, `aiOther`, only when non-zero).
+ */
 export interface RecordRefusals {
   quote: number;
   other: number;
+  aiQuote?: number;
+  aiOther?: number;
+}
+
+// ---------------------------------------------------------------------------
+// In-app AI review jobs
+// ---------------------------------------------------------------------------
+
+export type AiReviewStatus = 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED';
+
+export type AiReviewFailureCode =
+  | 'MODEL_UNAVAILABLE'
+  | 'MODEL_BLOCKED'
+  | 'MODEL_OUTPUT_INVALID'
+  | 'CASE_LOCKED'
+  | 'AI_DAILY_CAP_REACHED'
+  | 'JOB_TIMED_OUT'
+  | 'INTERNAL_ERROR';
+
+/** Stored at `prr:aijob:{issueKey}:{jobId}`. Holds counts and ids only, never record text. */
+export interface AiReviewJob {
+  jobId: string;
+  issueKey: string;
+  recordIds: string[];
+  status: AiReviewStatus;
+  groupsTotal: number;
+  groupsDone: number;
+  /** Record whose paragraphs are being reviewed now (used for the title when reviewing all records). */
+  currentRecordId?: string;
+  paragraphFrom: number;
+  paragraphTo: number;
+  paragraphTotal: number;
+  proposed: number;
+  dropped: number;
+  /** Records answered from the rerun cache without a model call. */
+  cachedRecords: number;
+  modelId?: string;
+  promptVersion: number;
+  startedBy: string;
+  startedAt: string;
+  updatedAt: string;
+  failureCode?: AiReviewFailureCode;
+}
+
+/** One model suggestion after the shape check (the guard decides what becomes a proposal). */
+export interface AiCandidate {
+  paragraphId: string;
+  exactQuote: string;
+  exemptionCode: string;
+  rationale: string;
+  confidence: number;
+}
+
+/**
+ * Stored at `prr:aicache:{issueKey}:{recordId}`: the candidates the guard accepted for one
+ * record version, so an unchanged rerun makes no model call. No record text beyond the quotes.
+ */
+export interface AiReviewCache {
+  contentHash: string;
+  promptVersion: number;
+  modelId: string;
+  candidates: AiCandidate[];
+}
+
+/** Stored at `prr:aicap:{yyyy-mm-dd UTC}`. */
+export interface AiDailyCap {
+  calls: number;
 }
 
 // ---------------------------------------------------------------------------

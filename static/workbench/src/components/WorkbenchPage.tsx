@@ -7,6 +7,7 @@ import {
   type HostContext
 } from '../api/bridgeClient';
 import type {
+  AiReviewJob,
   CaseBundleView,
   CaseStatus,
   CaseSummaryView,
@@ -21,6 +22,14 @@ import type {
   WorkspaceBootstrap
 } from '../types/contracts';
 import { isSealedStatus } from '../types/contracts';
+import {
+  AI_REVIEW_POLL_MS,
+  aiDoneText,
+  aiFailedText,
+  aiProgressText,
+  aiStartErrorText,
+  isAiJobActive
+} from '../utils/aiReviewText';
 import {
   computeUpheldSpans,
   projectRedactedRecord
@@ -54,6 +63,11 @@ import { UntrackCaseModal } from './UntrackCaseModal';
 type NarrowTab = 'original' | 'redacted' | 'compliance';
 
 interface FeedbackBanner {
+  tone: 'info' | 'success' | 'warning' | 'danger';
+  text: string;
+}
+
+interface AiReviewNotice {
   tone: 'info' | 'success' | 'warning' | 'danger';
   text: string;
 }
@@ -100,6 +114,8 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const [untrackOpen, setUntrackOpen] = useState(false);
   const [finalizeMode, setFinalizeMode] = useState<'finalize' | 'retry' | null>(null);
   const closureSyncedRef = useRef<Set<string>>(new Set());
+  const [aiJob, setAiJob] = useState<AiReviewJob | null>(null);
+  const [aiNotice, setAiNotice] = useState<AiReviewNotice | null>(null);
 
   const originalScrollRef = useRef<HTMLDivElement>(null);
   const redactedScrollRef = useRef<HTMLDivElement>(null);
@@ -184,6 +200,48 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     },
     [activeRecordId, bootstrap?.cases, canEdit, loadReadOnlySummary, showFeedback]
   );
+
+  const loadBundleRef = useRef(loadBundle);
+  loadBundleRef.current = loadBundle;
+
+  // Poll the AI review job every 2 seconds while it runs; stop on DONE, FAILED, case change or unmount.
+  useEffect(() => {
+    if (aiJob === null || !isAiJobActive(aiJob)) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const res = await prrApi.getAiReviewJob(aiJob.issueKey, aiJob.jobId);
+        if (cancelled) return;
+        if (!res.ok) {
+          setAiJob(null);
+          setAiNotice({ tone: 'danger', text: res.message });
+          return;
+        }
+        const next = res.data;
+        if (next.status === 'DONE' || next.status === 'FAILED') {
+          setAiNotice(
+            next.status === 'DONE'
+              ? { tone: 'success', text: aiDoneText(next) }
+              : { tone: next.failureCode === 'AI_DAILY_CAP_REACHED' ? 'warning' : 'danger', text: aiFailedText(next) }
+          );
+          await loadBundleRef.current(next.issueKey);
+          if (cancelled) return;
+        }
+        setAiJob(next);
+      })();
+    }, AI_REVIEW_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [aiJob]);
+
+  useEffect(() => {
+    if (aiJob !== null && aiJob.issueKey !== selectedIssueKey) {
+      setAiJob(null);
+      setAiNotice(null);
+    }
+  }, [aiJob, selectedIssueKey]);
 
   const loadWorkspace = useCallback(
     async (preferredKey?: string | null): Promise<void> => {
@@ -532,6 +590,28 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const readOnly = bundle
     ? isSealedStatus(bundle.case.status) || bundle.case.status === 'READY_FOR_RELEASE'
     : true;
+
+  const canReviewAi = canEdit && bundle !== null && !readOnly;
+  const aiReviewActive = isAiJobActive(aiJob);
+  const aiStatus: AiReviewNotice | null =
+    aiJob !== null && aiReviewActive
+      ? {
+          tone: 'info',
+          text: aiProgressText(aiJob, bundle?.records.find((r) => r.recordId === aiJob.currentRecordId)?.title ?? null)
+        }
+      : aiNotice;
+
+  const handleStartAiReview = async (recordId?: string): Promise<void> => {
+    if (!bundle || !canReviewAi || aiReviewActive) return;
+    setAiNotice(null);
+    const res = await prrApi.startAiReview(bundle.case.issueKey, recordId);
+    if (!res.ok) {
+      const soft = res.errorCode === 'AI_DAILY_CAP_REACHED' || res.errorCode === 'AI_UNAVAILABLE';
+      setAiNotice({ tone: soft ? 'warning' : 'danger', text: aiStartErrorText(res.errorCode, res.message) });
+      return;
+    }
+    setAiJob(res.data);
+  };
 
   const handleSelectCase = async (issueKey: string): Promise<void> => {
     if (!issueKey) return;
@@ -1037,6 +1117,9 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         busy={busy}
         demoSeeded={bootstrap?.demo.seeded ?? false}
         rovoAvailable={rovoAvailable}
+        canReviewAi={canReviewAi}
+        aiReviewActive={aiReviewActive}
+        onReviewAllAi={() => void handleStartAiReview()}
         canEdit={canEdit}
         canCreate={canCreate}
         onSelectCase={(key) => {
@@ -1341,6 +1424,10 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
               <OriginalSourcePane
                 record={activeRecord}
                 refusals={activeRecord ? bundle.refusals?.[activeRecord.recordId] : undefined}
+                canReviewAi={canReviewAi}
+                aiReviewActive={aiReviewActive}
+                aiReviewStatus={aiStatus}
+                onReviewWithAi={(recordId) => void handleStartAiReview(recordId)}
                 allCaseRedactions={bundle.redactions}
                 recordFindings={recordFindings}
                 recordRedactions={recordRedactions}

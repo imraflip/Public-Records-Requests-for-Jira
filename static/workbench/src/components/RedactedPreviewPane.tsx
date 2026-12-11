@@ -48,6 +48,8 @@ function sourceLabel(source: RedactionSource): string {
       return 'Rovo Proposal (Officer Upheld)';
     case 'SAMPLE_PROPOSAL':
       return `${SAMPLE_PROPOSAL_LABEL} (Officer Upheld)`;
+    case 'AI_REVIEW':
+      return 'AI Review Proposal (Officer Upheld)';
   }
 }
 

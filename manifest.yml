@@ -164,6 +164,14 @@ modules:
       projectTypes:
         - company-managed
         - team-managed
+  llm:
+    - key: prr-llm
+      model:
+        - claude
+  consumer:
+    - key: prr-ai-review-consumer
+      queue: prr-ai-review
+      function: prr-ai-review-worker
   function:
     - key: resolver
       handler: index.handler
@@ -171,6 +179,9 @@ modules:
       handler: rovo/router.handler
     - key: closure-gate-validator
       handler: workflow/closureGateValidator.run
+    - key: prr-ai-review-worker
+      handler: ai/reviewWorker.handler
+      timeoutSeconds: 900
 resources:
   - key: main
     path: static/workbench/dist

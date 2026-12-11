@@ -5,6 +5,9 @@
 import { randomBytes } from 'node:crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
 import type {
+  AiDailyCap,
+  AiReviewCache,
+  AiReviewJob,
   CaseBundle,
   DemoIndex,
   GateAttachment,
@@ -13,6 +16,7 @@ import type {
   PiiFinding,
   PrecedentConflict,
   PrecedentEntry,
+  ProposalSource,
   PrrCase,
   RecordRefusals,
   RedactionItem,
@@ -119,6 +123,22 @@ export const prrKeys = Object.freeze({
     assertIdSegment(recordId, 'recordId');
     return checked(`prr:refusals:${issueKey}:${recordId}`);
   },
+  aiJob: (issueKey: string, jobId: string): string => {
+    assertValidIssueKey(issueKey);
+    assertIdSegment(jobId, 'jobId');
+    return checked(`prr:aijob:${issueKey}:${jobId}`);
+  },
+  aiCache: (issueKey: string, recordId: string): string => {
+    assertValidIssueKey(issueKey);
+    assertIdSegment(recordId, 'recordId');
+    return checked(`prr:aicache:${issueKey}:${recordId}`);
+  },
+  aiCap: (utcDay: string): string => {
+    if (typeof utcDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(utcDay)) {
+      throw new DomainError('INVALID_KVS_KEY', 'Day is not a valid key segment');
+    }
+    return checked(`prr:aicap:${utcDay}`);
+  },
   demoIndex: (): string => 'prr:demo:index',
   gateSeen: (projectKey: string): string => {
     assertValidProjectKey(projectKey);
@@ -146,6 +166,14 @@ export const prrKeys = Object.freeze({
   refusalsPrefix: (issueKey: string): string => {
     assertValidIssueKey(issueKey);
     return `prr:refusals:${issueKey}:`;
+  },
+  aiJobPrefix: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return `prr:aijob:${issueKey}:`;
+  },
+  aiCachePrefix: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return `prr:aicache:${issueKey}:`;
   },
   precedentPrefix: (): string => 'prr:precedent:'
 });
@@ -575,32 +603,57 @@ function countOf(v: unknown): number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0;
 }
 
+function countsByCode(source: Partial<Record<RefusalCode, number>> | undefined): Partial<Record<RefusalCode, number>> {
+  const out: Partial<Record<RefusalCode, number>> = {};
+  for (const c of REFUSAL_CODES) {
+    const n = countOf(source?.[c]);
+    if (n > 0) out[c] = n;
+  }
+  return out;
+}
+
 /**
- * Adds one refusal to a record's counter. A plain read then write: two refusals
- * landing at the same moment can lose one increment, which is acceptable for a
- * visible count that is never used as evidence or as a gate.
+ * Adds one refusal to a record's counter. Agent refusals go to `total`/`byCode`; in-app AI
+ * review drops go to `aiDropped`, so neither path changes the other's count. A plain read then
+ * write: two refusals landing at the same moment can lose one increment, which is acceptable
+ * for a visible count that is never used as evidence or as a gate.
  */
-export async function recordRefusal(issueKey: string, recordId: string, code: RefusalCode): Promise<RefusalCounter> {
+export async function recordRefusal(
+  issueKey: string,
+  recordId: string,
+  code: RefusalCode,
+  source: ProposalSource = 'ROVO_AGENT'
+): Promise<RefusalCounter> {
   const key = prrKeys.refusals(issueKey, recordId);
   const current = await kvs.get<RefusalCounter>(key);
-  const byCode: Partial<Record<RefusalCode, number>> = {};
-  for (const c of REFUSAL_CODES) {
-    const n = countOf(current?.byCode?.[c]);
-    if (n > 0) byCode[c] = n;
+  const byCode = countsByCode(current?.byCode);
+  const aiDropped = countsByCode(current?.aiDropped);
+  let total = countOf(current?.total);
+  if (source === 'AI_REVIEW') {
+    aiDropped[code] = (aiDropped[code] ?? 0) + 1;
+  } else {
+    byCode[code] = (byCode[code] ?? 0) + 1;
+    total += 1;
   }
-  byCode[code] = (byCode[code] ?? 0) + 1;
-  const next: RefusalCounter = { total: countOf(current?.total) + 1, byCode };
+  const next: RefusalCounter = { total, byCode };
+  if (Object.keys(aiDropped).length > 0) next.aiDropped = aiDropped;
   await kvs.set(key, next);
   return next;
 }
 
-/** Quote not exact (including an empty quote) vs. wrong paragraph or exemption code. */
+/** Quote not exact (including an empty quote) vs. wrong paragraph or exemption code, per source. */
 export function summarizeRefusals(counter: RefusalCounter | null | undefined): RecordRefusals {
   const by = counter?.byCode ?? {};
-  return {
+  const ai = counter?.aiDropped ?? {};
+  const out: RecordRefusals = {
     quote: countOf(by.NON_VERBATIM_QUOTE) + countOf(by.EMPTY_QUOTE),
     other: countOf(by.INVALID_EXEMPTION_CODE) + countOf(by.PARAGRAPH_NOT_FOUND)
   };
+  const aiQuote = countOf(ai.NON_VERBATIM_QUOTE) + countOf(ai.EMPTY_QUOTE);
+  const aiOther = countOf(ai.INVALID_EXEMPTION_CODE) + countOf(ai.PARAGRAPH_NOT_FOUND);
+  if (aiQuote > 0) out.aiQuote = aiQuote;
+  if (aiOther > 0) out.aiOther = aiOther;
+  return out;
 }
 
 /** Non-zero refusal summaries keyed by record ID (strongly consistent batch read). */
@@ -610,9 +663,59 @@ export async function getRefusalSummaries(issueKey: string, recordIds: readonly 
   const counters = await batchGetAll<RefusalCounter>(recordIds.map((id) => prrKeys.refusals(issueKey, id)));
   for (const id of recordIds) {
     const summary = summarizeRefusals(counters.get(prrKeys.refusals(issueKey, id)));
-    if (summary.quote > 0 || summary.other > 0) out[id] = summary;
+    if (summary.quote > 0 || summary.other > 0 || summary.aiQuote !== undefined || summary.aiOther !== undefined) out[id] = summary;
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// In-app AI review: jobs, rerun cache and the daily call cap (no record text)
+// ---------------------------------------------------------------------------
+
+/** Random id for a new AI review job (`aij-` plus 16 hex characters). */
+export function newAiJobId(): string {
+  return `aij-${randomBytes(8).toString('hex')}`;
+}
+
+export async function getAiJob(issueKey: string, jobId: string): Promise<AiReviewJob | null> {
+  return (await kvs.get<AiReviewJob>(prrKeys.aiJob(issueKey, jobId))) ?? null;
+}
+
+export async function putAiJob(job: AiReviewJob): Promise<void> {
+  await setChecked(prrKeys.aiJob(job.issueKey, job.jobId), job);
+}
+
+export async function listAiJobs(issueKey: string): Promise<AiReviewJob[]> {
+  const entries = await queryAllByPrefix<AiReviewJob>(prrKeys.aiJobPrefix(issueKey));
+  return entries.map((e) => e.value).filter((j) => j !== null && typeof j === 'object');
+}
+
+export async function deleteAiJobs(issueKey: string, jobIds: readonly string[]): Promise<void> {
+  await batchDeleteAll(jobIds.map((id) => prrKeys.aiJob(issueKey, id)));
+}
+
+export async function getAiCache(issueKey: string, recordId: string): Promise<AiReviewCache | null> {
+  return (await kvs.get<AiReviewCache>(prrKeys.aiCache(issueKey, recordId))) ?? null;
+}
+
+export async function putAiCache(issueKey: string, recordId: string, cache: AiReviewCache): Promise<void> {
+  await setChecked(prrKeys.aiCache(issueKey, recordId), cache);
+}
+
+export async function getAiCapCalls(utcDay: string): Promise<number> {
+  const current = await kvs.get<AiDailyCap>(prrKeys.aiCap(utcDay));
+  return countOf(current?.calls);
+}
+
+/**
+ * Takes one model call from today's allowance. Returns false (and writes nothing) when the cap
+ * is already reached. Best effort like the refusal counter: a plain read then write.
+ */
+export async function takeAiCapCall(utcDay: string, cap: number): Promise<boolean> {
+  const calls = await getAiCapCalls(utcDay);
+  if (calls >= cap) return false;
+  await kvs.set(prrKeys.aiCap(utcDay), { calls: calls + 1 } satisfies AiDailyCap);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -836,19 +939,21 @@ export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBu
 }
 
 /**
- * Deletes every record/findings/redactions/refusals key for the case, then the conflict
+ * Deletes every record/findings/redactions/refusals/AI job/AI cache key for the case, then the conflict
  * ledger, the receipt, and finally the case. Precedent removal is a separate call.
  */
 export async function deleteCaseCascade(issueKey: string, options: { maxPages?: number } = {}): Promise<{ deletedKeys: number }> {
-  const [caseRecord, recordEntries, findingEntries, redactionEntries, refusalEntries] = await Promise.all([
+  const [caseRecord, recordEntries, findingEntries, redactionEntries, refusalEntries, aiJobEntries, aiCacheEntries] = await Promise.all([
     kvs.get<PrrCase>(prrKeys.case(issueKey)),
     queryAllByPrefix<unknown>(prrKeys.recordPrefix(issueKey), options),
     queryAllByPrefix<unknown>(prrKeys.findingsPrefix(issueKey), options),
     queryAllByPrefix<unknown>(prrKeys.redactionsPrefix(issueKey), options),
-    queryAllByPrefix<unknown>(prrKeys.refusalsPrefix(issueKey), options)
+    queryAllByPrefix<unknown>(prrKeys.refusalsPrefix(issueKey), options),
+    queryAllByPrefix<unknown>(prrKeys.aiJobPrefix(issueKey), options),
+    queryAllByPrefix<unknown>(prrKeys.aiCachePrefix(issueKey), options)
   ]);
   const keys = new Set<string>();
-  for (const group of [recordEntries, findingEntries, redactionEntries, refusalEntries]) {
+  for (const group of [recordEntries, findingEntries, redactionEntries, refusalEntries, aiJobEntries, aiCacheEntries]) {
     for (const r of group) keys.add(r.key);
   }
   for (const s of caseRecord?.records ?? []) {
@@ -856,6 +961,7 @@ export async function deleteCaseCascade(issueKey: string, options: { maxPages?: 
     keys.add(prrKeys.findings(issueKey, s.recordId));
     keys.add(prrKeys.redactions(issueKey, s.recordId));
     keys.add(prrKeys.refusals(issueKey, s.recordId));
+    keys.add(prrKeys.aiCache(issueKey, s.recordId));
   }
   await batchDeleteAll([...keys]);
   await Promise.all([kvs.delete(prrKeys.conflicts(issueKey)), kvs.delete(prrKeys.receipt(issueKey))]);

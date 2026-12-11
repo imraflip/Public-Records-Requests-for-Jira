@@ -29,7 +29,7 @@ export type SourceType = 'CONFLUENCE_PAGE' | 'JIRA_ISSUE_THREAD' | 'STRUCTURED_P
 export type PiiType = 'SSN' | 'PAYMENT_CARD' | 'EMAIL' | 'PHONE' | 'STREET_ADDRESS' | 'ACCOUNT_NUMBER';
 export type PiiFindingStatus = 'DETECTED' | 'CONVERTED_TO_REDACTION' | 'DISMISSED' | 'COVERED_BY_REDACTION';
 
-export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT' | 'SAMPLE_PROPOSAL';
+export type RedactionSource = 'OFFICER_MANUAL' | 'PII_RADAR' | 'ROVO_AGENT' | 'SAMPLE_PROPOSAL' | 'AI_REVIEW';
 
 /** SEEN: the gate ran in this project. NOT_SEEN: no evidence yet. MISSING: Jira closed a blocked case. */
 export type GateAttachment = 'SEEN' | 'NOT_SEEN' | 'MISSING';
@@ -329,10 +329,46 @@ export interface CaseBundleView {
   refusals?: Record<string, RecordRefusals>;
 }
 
-/** Quote not exact (including empty) vs. wrong paragraph or exemption code. */
+/** Quote not exact (including empty) vs. wrong paragraph or exemption code; AI review drops only when non-zero. */
 export interface RecordRefusals {
   quote: number;
   other: number;
+  aiQuote?: number;
+  aiOther?: number;
+}
+
+export type AiReviewStatus = 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED';
+
+export type AiReviewFailureCode =
+  | 'MODEL_UNAVAILABLE'
+  | 'MODEL_BLOCKED'
+  | 'MODEL_OUTPUT_INVALID'
+  | 'CASE_LOCKED'
+  | 'AI_DAILY_CAP_REACHED'
+  | 'JOB_TIMED_OUT'
+  | 'INTERNAL_ERROR';
+
+/** One in-app AI review job: counts and ids only, never record text. */
+export interface AiReviewJob {
+  jobId: string;
+  issueKey: string;
+  recordIds: string[];
+  status: AiReviewStatus;
+  groupsTotal: number;
+  groupsDone: number;
+  currentRecordId?: string;
+  paragraphFrom: number;
+  paragraphTo: number;
+  paragraphTotal: number;
+  proposed: number;
+  dropped: number;
+  cachedRecords: number;
+  modelId?: string;
+  promptVersion: number;
+  startedBy: string;
+  startedAt: string;
+  updatedAt: string;
+  failureCode?: AiReviewFailureCode;
 }
 
 export interface CaseSummaryView {

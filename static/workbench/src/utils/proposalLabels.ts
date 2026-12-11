@@ -1,5 +1,5 @@
 /**
- * Labels that keep seeded sample proposals apart from proposals the agent made,
+ * Labels that keep seeded sample proposals apart from proposals the agent or the in-app AI review made,
  * plus the decision-support sentence shown wherever AI output is offered.
  */
 import type { RedactionSource } from '../types/contracts';
@@ -13,13 +13,22 @@ export function isSampleProposal(source: RedactionSource): boolean {
 }
 
 /** Text for a pending proposal's source pill and inline chip. */
+export const AI_REVIEW_PROPOSAL_LABEL = 'AI REVIEW PROPOSAL';
+
 export function pendingProposalLabel(source: RedactionSource): string {
-  return isSampleProposal(source) ? SAMPLE_PROPOSAL_LABEL : 'ROVO PROPOSAL';
+  if (isSampleProposal(source)) return SAMPLE_PROPOSAL_LABEL;
+  return source === 'AI_REVIEW' ? AI_REVIEW_PROPOSAL_LABEL : 'ROVO PROPOSAL';
 }
 
 /** Short inline chip prefix placed inside the record text. */
 export function pendingChipLabel(source: RedactionSource): string {
-  return isSampleProposal(source) ? SAMPLE_PROPOSAL_LABEL : 'ROVO';
+  if (isSampleProposal(source)) return SAMPLE_PROPOSAL_LABEL;
+  return source === 'AI_REVIEW' ? 'AI REVIEW' : 'ROVO';
+}
+
+/** Sources whose pending items are AI suggestions (or seeded samples of them) and carry the disclaimer. */
+export function isAiSuggestion(source: RedactionSource): boolean {
+  return source === 'ROVO_AGENT' || source === 'AI_REVIEW' || source === 'SAMPLE_PROPOSAL';
 }
 
 /** Plain source name for logs and provenance. */
@@ -33,5 +42,7 @@ export function sourceDisplayName(source: RedactionSource): string {
       return 'Rovo agent';
     case 'SAMPLE_PROPOSAL':
       return SAMPLE_PROPOSAL_LABEL;
+    case 'AI_REVIEW':
+      return 'AI review';
   }
 }

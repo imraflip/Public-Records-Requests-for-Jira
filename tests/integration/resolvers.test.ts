@@ -50,7 +50,9 @@ const EXPECTED_KEYS = [
   'untrackCase',
   'getGateAttachPlan',
   'attachClosureGate',
-  'removeClosureGate'
+  'removeClosureGate',
+  'startAiReview',
+  'getAiReviewJob'
 ];
 
 type Envelope = { ok: true; data: any } | { ok: false; errorCode: string; message: string; details?: Record<string, unknown> };
@@ -73,7 +75,7 @@ describe('resolver registration', () => {
   it('registers exactly the expected keys', () => {
     expect([...registry.keys].sort()).toEqual([...EXPECTED_KEYS].sort());
     expect(new Set(registry.keys).size).toBe(registry.keys.length);
-    expect(registry.keys).toHaveLength(32);
+    expect(registry.keys).toHaveLength(34);
   });
 
   it('answers ping inside the envelope', async () => {

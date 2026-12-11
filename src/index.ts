@@ -25,6 +25,7 @@ import {
 } from './services/caseService';
 import { ingestRecord, listConfluenceSpaces, rescanPii, searchConfluencePages } from './services/ingestionService';
 import { resetDemo, seedRealisticDemo } from './services/demoSeeder';
+import { getAiReviewJob, startAiReview } from './services/aiReviewService';
 import { attachClosureGate, getGateAttachPlan, removeClosureGate } from './services/gateAttachService';
 import { finalizeRelease, getReleasePacket, syncCaseClosure, verifyReceiptIntegrity } from './services/releaseService';
 
@@ -92,5 +93,7 @@ resolver.define('untrackCase', wrap(untrackCase));
 resolver.define('getGateAttachPlan', wrap(getGateAttachPlan));
 resolver.define('attachClosureGate', wrap(attachClosureGate));
 resolver.define('removeClosureGate', wrap(removeClosureGate));
+resolver.define('startAiReview', wrap(startAiReview));
+resolver.define('getAiReviewJob', wrap(getAiReviewJob));
 
 export const handler = resolver.getDefinitions();

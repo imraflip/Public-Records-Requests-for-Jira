@@ -17,6 +17,10 @@ export interface LedgerHeaderProps {
   busy: boolean;
   demoSeeded: boolean;
   rovoAvailable: boolean;
+  /** Editor on a writable case: the in-app AI review may be started. */
+  canReviewAi: boolean;
+  aiReviewActive: boolean;
+  onReviewAllAi: () => void;
   canEdit: boolean;
   canCreate: boolean;
   onSelectCase: (issueKey: string) => void;
@@ -86,6 +90,9 @@ export function LedgerHeader({
   busy,
   demoSeeded,
   rovoAvailable,
+  canReviewAi,
+  aiReviewActive,
+  onReviewAllAi,
   canEdit,
   canCreate,
   onSelectCase,
@@ -227,20 +234,36 @@ export function LedgerHeader({
                     : `Gate: ${blockingGateCount} Blocking`}
               </span>
 
-              {rovoAvailable ? (
+              {rovoAvailable || canReviewAi ? (
                 <span className="prr-ask-group">
-                  <button
-                    type="button"
-                    className="prr-btn prr-btn-sm"
-                    data-testid="ask-rovo-btn"
-                    onClick={onOpenRovo}
-                    disabled={busy}
-                    aria-describedby="prr-ask-disclaimer"
-                    title="Open Public Records Officer in Rovo to analyze FOIA exemptions and cross-case precedents"
-                  >
-                    <PrrIcon name="ai-agent" label="Public Records Officer" />
-                    Ask Public Records Officer
-                  </button>
+                  {rovoAvailable ? (
+                    <button
+                      type="button"
+                      className="prr-btn prr-btn-sm"
+                      data-testid="ask-rovo-btn"
+                      onClick={onOpenRovo}
+                      disabled={busy}
+                      aria-describedby="prr-ask-disclaimer"
+                      title="Open Public Records Officer in Rovo to analyze FOIA exemptions and cross-case precedents"
+                    >
+                      <PrrIcon name="ai-agent" label="Public Records Officer" />
+                      Ask Public Records Officer
+                    </button>
+                  ) : null}
+                  {canReviewAi ? (
+                    <button
+                      type="button"
+                      className="prr-btn prr-btn-sm"
+                      data-testid="ai-review-all-btn"
+                      onClick={onReviewAllAi}
+                      disabled={busy || aiReviewActive}
+                      aria-describedby="prr-ask-disclaimer"
+                      title="Ask AI to suggest redactions in every record of this case. Each suggestion waits for a person to approve it."
+                    >
+                      <PrrIcon name="ai-agent" label="" />
+                      Review all records
+                    </button>
+                  ) : null}
                   <span id="prr-ask-disclaimer" className="prr-ask-disclaimer" data-testid="ai-disclaimer-ask">
                     {AI_DISCLAIMER}
                   </span>

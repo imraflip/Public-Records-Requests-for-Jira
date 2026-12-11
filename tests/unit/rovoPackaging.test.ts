@@ -114,8 +114,13 @@ describe('Rovo packaging guardrails', () => {
       const entry = new RegExp(`- key: ${key}\\n(?:\\s{6}.*\\n)*?\\s{6}function: rovo-action-router\\n`);
       expect(actions + '\n', key).toMatch(entry);
     }
-    // Functions stay at three (resolver, router, validator).
-    expect(block('  function:').filter((l) => /^\s{4}- key:/.test(l))).toHaveLength(3);
+    // The MCP module adds no function: the four are the resolver, the router, the validator and the AI review queue worker.
+    expect(block('  function:').filter((l) => /^\s{4}- key:/.test(l)).map((l) => l.trim())).toEqual([
+      '- key: resolver',
+      '- key: rovo-action-router',
+      '- key: closure-gate-validator',
+      '- key: prr-ai-review-worker'
+    ]);
   });
 });
 

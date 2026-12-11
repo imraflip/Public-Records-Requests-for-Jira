@@ -20,8 +20,8 @@ import {
   computeUpheldSpans
 } from '../utils/redactionProjection';
 import { PrrIcon } from './Icons';
-import { AI_DISCLAIMER, isSampleProposal, pendingChipLabel, pendingProposalLabel } from '../utils/proposalLabels';
-import { refusalNoteLines } from '../utils/refusalNote';
+import { AI_DISCLAIMER, isAiSuggestion, isSampleProposal, pendingChipLabel, pendingProposalLabel } from '../utils/proposalLabels';
+import { aiDroppedLines, refusalNoteLines } from '../utils/refusalNote';
 
 export interface NonVerbatimFeedback {
   paragraphId: string;
@@ -33,6 +33,12 @@ export interface OriginalSourcePaneProps {
   record: ResponsiveRecord | null;
   /** Refused agent suggestions on this record (editor bundle only). */
   refusals?: RecordRefusals | undefined;
+  /** Editor on a writable case: show "Review with AI" for this record. */
+  canReviewAi?: boolean;
+  aiReviewActive?: boolean;
+  /** Progress while a review runs, then its outcome. */
+  aiReviewStatus?: { tone: 'info' | 'success' | 'warning' | 'danger'; text: string } | null;
+  onReviewWithAi?: (recordId: string) => void;
   allCaseRedactions: readonly RedactionItem[];
   recordFindings: readonly PiiFinding[];
   recordRedactions: readonly RedactionItem[];
@@ -129,6 +135,10 @@ function formatOfficerName(
 export function OriginalSourcePane({
   record,
   refusals,
+  canReviewAi = false,
+  aiReviewActive = false,
+  aiReviewStatus = null,
+  onReviewWithAi,
   allCaseRedactions,
   recordFindings,
   recordRedactions,
@@ -156,6 +166,7 @@ export function OriginalSourcePane({
   const [proposalDraft, setProposalDraft] = useState<ProposalActionDraft | null>(null);
   const [conflictDraft, setConflictDraft] = useState<ConflictAckDraft | null>(null);
   const refusalLines = refusalNoteLines(refusals);
+  const aiDropLines = aiDroppedLines(refusals);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -335,18 +346,61 @@ export function OriginalSourcePane({
             {record.custodianLabel ? <span>Custodian: {record.custodianLabel}</span> : null}
             <span className="prr-mono">{record.byteLength.toLocaleString()} bytes</span>
           </div>
+          {canReviewAi && onReviewWithAi ? (
+            <div className="prr-ai-review-row">
+              <button
+                type="button"
+                className="prr-btn prr-btn-sm"
+                data-testid="ai-review-record-btn"
+                onClick={() => onReviewWithAi(record.recordId)}
+                disabled={busy || aiReviewActive}
+                aria-describedby="prr-ai-review-disclaimer"
+                title="Ask AI to suggest redactions in this record. Each suggestion waits for a person to approve it."
+              >
+                <PrrIcon name="ai-agent" label="" />
+                Review with AI
+              </button>
+            </div>
+          ) : null}
+          {(canReviewAi && onReviewWithAi) || recordRedactions.some((r) => r.humanDecision === 'PENDING' && isAiSuggestion(r.source)) ? (
+            <p id="prr-ai-review-disclaimer" className="prr-ai-disclaimer" data-testid="ai-disclaimer-original">
+              <PrrIcon name="information" label="" />
+              {AI_DISCLAIMER}
+            </p>
+          ) : null}
+          {aiReviewStatus ? (
+            <p
+              className={`prr-ai-review-status prr-ai-review-status-${aiReviewStatus.tone}`}
+              data-testid="ai-review-status"
+              data-tone={aiReviewStatus.tone}
+              role="status"
+              aria-live="polite"
+            >
+              <PrrIcon
+                name={
+                  aiReviewStatus.tone === 'success'
+                    ? 'success'
+                    : aiReviewStatus.tone === 'danger'
+                      ? 'error'
+                      : aiReviewStatus.tone === 'warning'
+                        ? 'warning'
+                        : 'clock'
+                }
+                label=""
+              />
+              <span>{aiReviewStatus.text}</span>
+            </p>
+          ) : null}
           {refusalLines.length > 0 ? (
             <p className="prr-refusal-note" data-testid="refusal-note" role="note">
               <PrrIcon name="shield" label="" />
               <span>{refusalLines.join(' ')}</span>
             </p>
           ) : null}
-          {recordRedactions.some(
-            (r) => r.humanDecision === 'PENDING' && (r.source === 'ROVO_AGENT' || r.source === 'SAMPLE_PROPOSAL')
-          ) ? (
-            <p className="prr-ai-disclaimer" data-testid="ai-disclaimer-original">
-              <PrrIcon name="information" label="" />
-              {AI_DISCLAIMER}
+          {aiDropLines.length > 0 ? (
+            <p className="prr-refusal-note" data-testid="ai-dropped-note" role="note">
+              <PrrIcon name="shield" label="" />
+              <span>{aiDropLines.join(' ')}</span>
             </p>
           ) : null}
           <div className="prr-field-hint" data-testid="pii-manual-names-hint">
@@ -1048,7 +1102,7 @@ export function OriginalSourcePane({
                                 {isSampleProposal(prop.source) ? (
                                   <PrrIcon name="file" label="Sample data" />
                                 ) : (
-                                  <PrrIcon name="ai-agent" label="Public Records Officer" />
+                                  <PrrIcon name="ai-agent" label={prop.source === 'AI_REVIEW' ? 'AI review' : 'Public Records Officer'} />
                                 )}
                                 <span
                                   className="prr-lozenge prr-lozenge-discovery prr-mono"

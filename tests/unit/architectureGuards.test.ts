@@ -107,10 +107,12 @@ describe('architecture guards', () => {
 
     it('keeps services free of direct @forge imports', () => {
       expect(SERVICES.map((f) => f.path).sort()).toEqual([
+        'src/services/aiReviewService.ts',
         'src/services/caseService.ts',
         'src/services/demoSeeder.ts',
         'src/services/gateAttachService.ts',
         'src/services/ingestionService.ts',
+        'src/services/proposeGuard.ts',
         'src/services/releaseService.ts'
       ]);
       expect(offenders(SERVICES, /from\s*['"]@forge\//)).toEqual([]);
