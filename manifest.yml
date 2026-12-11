@@ -175,6 +175,8 @@ modules:
   function:
     - key: resolver
       handler: index.handler
+      runtime:
+        memoryMB: 1024
     - key: rovo-action-router
       handler: rovo/router.handler
     - key: closure-gate-validator

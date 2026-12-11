@@ -669,7 +669,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     setTriageFilter('ALL');
     setFeedback({
       tone: 'success',
-      text: `Ingested record (${pluralize(res.data.paragraphCount, 'paragraph')}, ${pluralize(res.data.findingsCount, 'PII hit')} detected, ${pluralize(res.data.activeConflicts, 'active conflict')}).`
+      text: `${(res.data.recordIds?.length ?? 1) > 1 ? `Saved ${res.data.recordIds.length} records` : 'Ingested record'} (${pluralize(res.data.paragraphCount, 'paragraph')}, ${pluralize(res.data.findingsCount, 'PII hit')} detected, ${pluralize(res.data.activeConflicts, 'active conflict')}).`
     });
     await refreshBootstrapSilent();
     return true;

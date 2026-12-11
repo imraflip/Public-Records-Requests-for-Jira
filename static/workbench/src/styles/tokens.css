@@ -1159,6 +1159,34 @@ textarea:focus-visible,
   font-weight: var(--ds-font-weight-semibold, 600);
 }
 
+/* A file inside an email, listed under the email. */
+.prr-attachment-nested {
+  padding-left: var(--ds-space-300, 24px);
+  border-left: 2px solid var(--ds-border, #091e4224);
+  margin-left: var(--ds-space-150, 12px);
+}
+
+/* Where one record of a split file starts in the preview. */
+.prr-part-marker {
+  display: block;
+  margin: var(--ds-space-100, 8px) 0 var(--ds-space-050, 4px);
+  padding: var(--ds-space-025, 2px) var(--ds-space-100, 8px);
+  border-left: 3px solid var(--ds-border-brand, #0c66e4);
+  background-color: var(--ds-background-selected, #e9f2ff);
+  color: var(--ds-text-selected, #0c66e4);
+  font: var(--ds-font-body-small, 400 12px/16px ui-sans-serif, system-ui, sans-serif);
+  font-weight: var(--ds-font-weight-semibold, 600);
+}
+
+.prr-ingest-parts {
+  padding: var(--ds-space-100, 8px) var(--ds-space-150, 12px);
+  border: 1px solid var(--ds-border-information, #1d7afc);
+  border-radius: var(--ds-radius-medium, 6px);
+  background-color: var(--ds-background-information, #e9f2ff);
+  color: var(--ds-text, #172b4d);
+  margin: 0;
+}
+
 .prr-ingest-preview {
   display: flex;
   flex-direction: column;

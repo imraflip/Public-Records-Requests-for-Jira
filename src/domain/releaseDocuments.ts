@@ -29,6 +29,10 @@ export interface ReleaseDocumentRecord {
   title: string;
   sourceType: SourceType;
   paragraphs: ProjectedParagraph[];
+  /** The imported file's name, and the email it came out of, for an attachment record. */
+  attachment?: { filename: string; parentFilename?: string };
+  /** Set when a long file was saved as several records. */
+  part?: { index: number; total: number };
 }
 
 export interface VaughnRow {
@@ -103,6 +107,19 @@ const SOURCE_LABELS: Readonly<Record<SourceType, string>> = Object.freeze({
   EMAIL_PASTE: 'Email thread',
   JIRA_ATTACHMENT: 'Jira attachment'
 });
+
+/**
+ * "Jira attachment: Contract.pdf", "Jira attachment: claim.eml, file Contract.pdf" or the
+ * source kind, then "part 2 of 3" for a split file.
+ */
+export function recordSourceLine(r: Pick<ReleaseDocumentRecord, 'sourceType' | 'attachment' | 'part'>): string {
+  let line = SOURCE_LABELS[r.sourceType];
+  if (r.attachment !== undefined) {
+    line += r.attachment.parentFilename !== undefined ? `: ${r.attachment.parentFilename}, file ${r.attachment.filename}` : `: ${r.attachment.filename}`;
+  }
+  if (r.part !== undefined) line += ` · part ${r.part.index} of ${r.part.total}`;
+  return line;
+}
 
 function exemptionsInvoked(rows: readonly VaughnRow[]): Array<{ code: ExemptionCode; title: string; count: number }> {
   const counts = new Map<ExemptionCode, number>();
@@ -315,7 +332,7 @@ export function buildReleasePacketHtml(input: ReleaseDocumentInput): string {
             (r, i) => `
   <article class="prr-record">
     <h3>Record ${i + 1}: ${escapeHtml(r.title)}</h3>
-    <div class="prr-meta-line">${escapeHtml(SOURCE_LABELS[r.sourceType])} · ${r.paragraphs.length} paragraph${r.paragraphs.length === 1 ? '' : 's'}</div>
+    <div class="prr-meta-line">${escapeHtml(recordSourceLine(r))} · ${r.paragraphs.length} paragraph${r.paragraphs.length === 1 ? '' : 's'}</div>
     ${r.paragraphs.map(packetParagraph).join('\n    ')}
   </article>`
           )
@@ -464,7 +481,7 @@ export function buildConfluenceStorageBody(input: ReleaseDocumentInput): string 
     (input.records.length === 0
       ? '<p>No responsive records were located.</p>'
       : input.records
-          .map((r) => `<h3>${escapeHtml(r.title)}</h3>` + r.paragraphs.map(storageParagraph).join(''))
+          .map((r) => `<h3>${escapeHtml(r.title)}</h3><p><em>${escapeHtml(recordSourceLine(r))}</em></p>` + r.paragraphs.map(storageParagraph).join(''))
           .join(''));
 
   const full = summary + clock + vaughn + preview + receipt;

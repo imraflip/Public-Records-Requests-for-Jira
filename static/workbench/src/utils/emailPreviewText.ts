@@ -19,10 +19,15 @@ function messages(count: number): string {
   return count === 1 ? '1 message' : `${count} messages`;
 }
 
-/** "Email thread, 3 messages" or "Jira attachment: Contract.txt" (plus the message count for an .eml); null for other sources. */
+/**
+ * "Email thread, 3 messages", "Jira attachment: Contract.txt" or, for a file taken from inside
+ * an email, "Jira attachment: claim.eml, file Contract.pdf" (plus the message count for an
+ * email file); null for other sources.
+ */
 export function recordSourceLabel(record: Pick<ResponsiveRecord, 'sourceType' | 'attachment' | 'email'>): string | null {
   if (record.sourceType === 'JIRA_ATTACHMENT' && record.attachment) {
-    const base = `Jira attachment: ${record.attachment.filename}`;
+    const a = record.attachment;
+    const base = a.parentFilename !== undefined ? `Jira attachment: ${a.parentFilename}, file ${a.filename}` : `Jira attachment: ${a.filename}`;
     return record.email ? `${base}, ${messages(record.email.messageCount)}` : base;
   }
   if (record.sourceType === 'EMAIL_PASTE') {

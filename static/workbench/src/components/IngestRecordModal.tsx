@@ -29,7 +29,25 @@ type IngestTab = 'STRUCTURED_PASTE' | 'EMAIL_PASTE' | 'JIRA_ISSUE_THREAD' | 'JIR
 const FILE_TOO_LARGE = 'This file is larger than 2 MB.';
 const TOO_LARGE_TO_SEND =
   'This is too large to send from the browser. Attach the file to a Jira issue and import it with Jira attachment.';
-const ONLY_EML = 'Only .eml files can be dropped here. Use Jira attachment for .txt and .html files.';
+const ONLY_EML = 'Only .eml files can be dropped here. Use Jira attachment for other files.';
+
+/** Radio value for an attachment, or for a file inside an email attachment. */
+function attachmentChoice(id: string, nestedIndex?: number): string {
+  return nestedIndex === undefined ? id : `${id}:${nestedIndex}`;
+}
+
+function parseChoice(choice: string): { attachmentId: string; nestedIndex?: number } {
+  const colon = choice.indexOf(':');
+  return colon === -1 ? { attachmentId: choice } : { attachmentId: choice.slice(0, colon), nestedIndex: Number(choice.slice(colon + 1)) };
+}
+
+function PartMarker({ index, total }: { index: number; total: number }): React.ReactElement {
+  return (
+    <span className="prr-part-marker" data-testid="part-marker">
+      Part {index} of {total}
+    </span>
+  );
+}
 
 /** Bytes the text takes inside a resolver request (JSON escaping included). */
 function sendBytes(text: string): number {
@@ -39,8 +57,22 @@ function sendBytes(text: string): number {
 function PreviewCards({ preview }: { preview: IngestPreview }): React.ReactElement {
   const repeats = removedRepeatsLine(preview.removedRepeatedParagraphs);
   const quoted = removedQuotedLinesLine(preview.removedQuotedLines);
+  const total = preview.parts.length;
+  const partAt = (card: number, paragraph: number): number | null => {
+    const found = preview.parts.find((p) => p.start.card === card && p.start.paragraph === paragraph);
+    return found ? found.index : null;
+  };
+  const marker = (card: number, paragraph: number): React.ReactElement | null => {
+    const index = partAt(card, paragraph);
+    return index === null ? null : <PartMarker index={index} total={total} />;
+  };
   return (
     <div className="prr-ingest-preview" data-testid="ingest-preview">
+      {total > 1 ? (
+        <p className="prr-ingest-parts" role="status" data-testid="ingest-parts">
+          This file will be saved as {total} records.
+        </p>
+      ) : null}
       {repeats || quoted ? (
         <div className="prr-ingest-removed" data-testid="ingest-removed" role="status">
           {repeats ? <p data-testid="ingest-removed-repeats">{repeats}</p> : null}
@@ -52,7 +84,9 @@ function PreviewCards({ preview }: { preview: IngestPreview }): React.ReactEleme
         {preview.normalizedBytes.toLocaleString()} bytes).
       </p>
       {preview.messages.map((m, idx) => (
-        <article key={idx} className="prr-email-card" data-testid="email-card" aria-label={m.headerParagraph === null ? 'File text' : `Message ${idx + 1}`}>
+        <React.Fragment key={idx}>
+        {marker(idx, -1)}
+        <article className="prr-email-card" data-testid="email-card" aria-label={m.headerParagraph === null ? 'File text' : `Message ${idx + 1}`}>
           <header className="prr-email-card-header">
             <strong>{m.headerParagraph === null ? 'File text' : `Message ${idx + 1}`}</strong>
             {m.headerParagraph !== null ? (
@@ -92,10 +126,14 @@ function PreviewCards({ preview }: { preview: IngestPreview }): React.ReactEleme
           </header>
           <div className="prr-email-card-body">
             {m.paragraphs.map((p, i) => (
-              <p key={i}>{p}</p>
+              <React.Fragment key={i}>
+                {marker(idx, i)}
+                <p>{p}</p>
+              </React.Fragment>
             ))}
           </div>
         </article>
+        </React.Fragment>
       ))}
     </div>
   );
@@ -242,7 +280,7 @@ export function IngestRecordModal({
       return emailText.trim().length > 0 && !emailTooLarge ? { type: 'EMAIL_PASTE', rawText: emailText, format: 'PASTE' } : null;
     }
     if (tab === 'JIRA_ATTACHMENT' && selectedAttachmentId !== '') {
-      return { type: 'JIRA_ATTACHMENT', sourceIssueKey: attachIssueKey.trim().toUpperCase(), attachmentId: selectedAttachmentId };
+      return { type: 'JIRA_ATTACHMENT', sourceIssueKey: attachIssueKey.trim().toUpperCase(), ...parseChoice(selectedAttachmentId) };
     }
     return null;
   };
@@ -343,6 +381,46 @@ export function IngestRecordModal({
       resetFields();
       onClose();
     }
+  };
+
+  const attachmentRow = (row: {
+    choice: string;
+    filename: string;
+    detail: string;
+    supported: boolean;
+    refusal: string | null;
+    nested: boolean;
+  }): React.ReactElement => {
+    const disabled = row.refusal !== null;
+    return (
+      <label
+        key={row.choice}
+        className={`prr-attachment-item${row.nested ? ' prr-attachment-nested' : ''}${disabled ? ' prr-attachment-item-disabled' : ''}`}
+        data-testid={row.nested ? 'attachment-child' : 'attachment-item'}
+        data-supported={row.supported ? 'true' : 'false'}
+      >
+        <input
+          type="radio"
+          name="prr-attachment"
+          value={row.choice}
+          checked={selectedAttachmentId === row.choice}
+          disabled={disabled}
+          onChange={() => {
+            setSelectedAttachmentId(row.choice);
+            clearPreview();
+          }}
+        />
+        <span className="prr-attachment-text">
+          <span className="prr-attachment-name">{row.filename}</span>
+          <span className="prr-field-hint">{row.detail}</span>
+          {row.refusal ? (
+            <span className="prr-field-hint" data-testid="attachment-refusal">
+              {row.refusal}
+            </span>
+          ) : null}
+        </span>
+      </label>
+    );
   };
 
   const tabButton = (id: IngestTab, label: string, extra: { disabled?: boolean; title?: string } = {}): React.ReactElement => (
@@ -630,46 +708,41 @@ export function IngestRecordModal({
                     </button>
                   </div>
                   <span className="prr-field-hint">
-                    .eml, .txt and .html files up to 2 MB, read with your Jira permissions.
+                    .eml, .msg, .pdf, .docx, .txt and .html files up to 2 MB, read with your Jira permissions. Files
+                    inside an email are listed under it. A file with more than 100 KB of text is saved as numbered
+                    records.
                   </span>
                 </div>
                 {attachNote ? <div className="prr-banner prr-banner-warning">{attachNote}</div> : null}
                 {attachments && attachments.length > 0 ? (
                   <div className="prr-attachment-list" role="radiogroup" aria-label="Attachments" data-testid="attachment-list">
-                    {attachments.map((a) => {
-                      const disabled = a.refusal !== null;
-                      return (
-                        <label
-                          key={a.id}
-                          className={`prr-attachment-item${disabled ? ' prr-attachment-item-disabled' : ''}`}
-                          data-testid="attachment-item"
-                          data-supported={a.supported ? 'true' : 'false'}
-                        >
-                          <input
-                            type="radio"
-                            name="prr-attachment"
-                            value={a.id}
-                            checked={selectedAttachmentId === a.id}
-                            disabled={disabled}
-                            onChange={() => {
-                              setSelectedAttachmentId(a.id);
-                              clearPreview();
-                            }}
-                          />
-                          <span className="prr-attachment-text">
-                            <span className="prr-attachment-name">{a.filename}</span>
-                            <span className="prr-field-hint">
-                              {fileSizeLabel(a.size)} · {a.authorDisplayName}
-                            </span>
-                            {a.refusal ? (
-                              <span className="prr-field-hint" data-testid="attachment-refusal">
-                                {a.refusal}
-                              </span>
-                            ) : null}
-                          </span>
-                        </label>
-                      );
-                    })}
+                    {attachments.map((a) => (
+                      <React.Fragment key={a.id}>
+                        {attachmentRow({
+                          choice: attachmentChoice(a.id),
+                          filename: a.filename,
+                          detail: `${fileSizeLabel(a.size)} · ${a.authorDisplayName}`,
+                          supported: a.supported,
+                          refusal: a.refusal,
+                          nested: false
+                        })}
+                        {(a.children ?? []).map((c) =>
+                          attachmentRow({
+                            choice: attachmentChoice(a.id, c.index),
+                            filename: c.filename,
+                            detail: `${fileSizeLabel(c.size)} · inside ${a.filename}`,
+                            supported: c.supported,
+                            refusal: c.refusal,
+                            nested: true
+                          })
+                        )}
+                        {a.childrenNote ? (
+                          <p className="prr-field-hint prr-attachment-nested" data-testid="attachment-children-note">
+                            {a.childrenNote}
+                          </p>
+                        ) : null}
+                      </React.Fragment>
+                    ))}
                   </div>
                 ) : null}
               </>

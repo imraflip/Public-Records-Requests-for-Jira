@@ -10,6 +10,8 @@ import {
 } from '../../static/workbench/src/api/standaloneEmail';
 import { fileSizeLabel, recordSourceLabel, removedQuotedLinesLine, removedRepeatsLine } from '../../static/workbench/src/utils/emailPreviewText';
 import { OUTLOOK_THREAD } from '../fixtures/emailFixtures';
+import { partTitle, splitIntoParts } from '../../src/domain/recordParts';
+import { partTitleStandalone, splitIntoPartsStandalone } from '../../static/workbench/src/api/standaloneParts';
 
 const FIXTURES = [
   OUTLOOK_THREAD,
@@ -76,5 +78,37 @@ describe('ingest preview wording', () => {
 
   it('uses no long dashes in the new user-facing strings', () => {
     for (const s of [removedRepeatsLine(2), removedQuotedLinesLine(2), recordSourceLabel({ sourceType: 'EMAIL_PASTE' })]) expect(s).not.toMatch(/[–—]/);
+  });
+});
+
+describe('standalone part splitting mirror', () => {
+  const header = (n: number) => ({ text: `Message ${n} | From: Person ${n} | Subject: Claim`, header: true, card: n - 1 });
+  const body = (text: string, card: number) => ({ text, header: false, card });
+  const sentence = (i: number) => `Sentence ${i} about the culvert repair, café façade and résumé notes. `;
+
+  it('packs, cuts and titles exactly like the server', () => {
+    const inputs = [
+      Array.from({ length: 40 }, (_, i) => body(`Para ${i} ` + 'x'.repeat((i * 37) % 300), 0)),
+      [header(1), body('a'.repeat(90), 0), header(2), body('b'.repeat(90), 1), body(Array.from({ length: 30 }, (_, i) => sentence(i)).join('').trim(), 1)],
+      [body('ééé '.repeat(200).trim(), 0), body('no spaces' + 'z'.repeat(500), 0)],
+      Array.from({ length: 30 }, (_, i) => body('w'.repeat(150) + i, 0))
+    ];
+    for (const items of inputs) {
+      for (const cap of [64, 120, 200, 512]) {
+        expect(splitIntoPartsStandalone(items, cap, 20), `cap ${cap}`).toEqual(splitIntoParts(items, cap, 20));
+      }
+    }
+    for (const [base, i, n] of [['Contract.pdf', 2, 3], ['t'.repeat(300), 10, 20]] as const) {
+      expect(partTitleStandalone(base, i, n)).toBe(partTitle(base, i, n));
+    }
+  });
+
+  it('labels a file taken from inside an email with the email and the file', () => {
+    expect(
+      recordSourceLabel({
+        sourceType: 'JIRA_ATTACHMENT',
+        attachment: { id: '1', filename: 'Contract.pdf', mimeType: 'application/pdf', size: 10, sourceIssueKey: 'OPS-1', parentFilename: 'plow14-claim.eml', nestedIndex: 0 }
+      })
+    ).toBe('Jira attachment: plow14-claim.eml, file Contract.pdf');
   });
 });

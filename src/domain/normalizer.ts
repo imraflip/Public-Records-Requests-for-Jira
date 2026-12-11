@@ -3,7 +3,7 @@
  * Bottom layer of the domain: imports only ./types and node:crypto.
  */
 import { createHash, createHmac } from 'node:crypto';
-import type { Paragraph, RecordAttachment, RecordEmailSummary, ResponsiveRecord, SourceType } from './types';
+import type { Paragraph, RecordAttachment, RecordEmailSummary, RecordPart, ResponsiveRecord, SourceType } from './types';
 import { DomainError } from './types';
 
 // ---------------------------------------------------------------------------
@@ -138,6 +138,7 @@ export interface NormalizeRecordInput {
   sourceUrl?: string;
   attachment?: RecordAttachment;
   email?: RecordEmailSummary;
+  part?: RecordPart;
 }
 
 export type NormalizeRecordResult =
@@ -195,6 +196,7 @@ export function normalizeRecord(input: NormalizeRecordInput): NormalizeRecordRes
   if (input.sourceUrl !== undefined) record.sourceUrl = input.sourceUrl;
   if (input.attachment !== undefined) record.attachment = Object.freeze({ ...input.attachment });
   if (input.email !== undefined) record.email = Object.freeze({ ...input.email });
+  if (input.part !== undefined) record.part = Object.freeze({ ...input.part });
 
   return { ok: true, record: Object.freeze(record) };
 }

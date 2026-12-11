@@ -22,7 +22,8 @@ import {
   syncCaseClosure,
   verifyReceiptIntegrity
 } from '../../src/services/releaseService';
-import { buildConfluenceStorageBody, buildJiraCommentAdf, escapeHtml } from '../../src/domain/releaseDocuments';
+import { buildConfluenceStorageBody, buildJiraCommentAdf, escapeHtml, recordSourceLine } from '../../src/domain/releaseDocuments';
+import { makeEmlWithFiles } from '../fixtures/fileFixtures';
 import { loadCaseBundle } from '../../src/storage/kvsRepository';
 import type { PrrCase, ReleaseReceipt, ResponsiveRecord, VersionedList, RedactionItem, PiiFinding } from '../../src/domain/types';
 
@@ -61,7 +62,7 @@ const B5_RATIONALE = 'Predecisional deliberative recommendation still under inte
 
 const digits = (s: string): string => s.replace(/\D/g, '');
 
-async function readyCase(opts: { requestTitle?: string; recordTitle?: string; issueKey?: string } = {}): Promise<{ rev: number; recordId: string }> {
+async function readyCase(opts: { requestTitle?: string; recordTitle?: string; issueKey?: string; source?: Record<string, unknown> } = {}): Promise<{ rev: number; recordId: string }> {
   const issueKey = opts.issueKey ?? KEY;
   forge.addIssue(issueKey, 'Request');
   const created = data(
@@ -76,7 +77,7 @@ async function readyCase(opts: { requestTitle?: string; recordTitle?: string; is
     await run(ingestRecord as Fn, {
       issueKey,
       expectedCaseRevision: created.revision,
-      source: { type: 'STRUCTURED_PASTE', title: opts.recordTitle ?? 'Inspection memo', rawText: RECORD_TEXT }
+      source: opts.source ?? { type: 'STRUCTURED_PASTE', title: opts.recordTitle ?? 'Inspection memo', rawText: RECORD_TEXT }
     })
   );
   let view = ing.view;
@@ -297,6 +298,29 @@ describe('finalizeRelease: seal, index, deliver', () => {
     expect(precedentValues()).toEqual(precedentsBefore);
     expect(pagePosts()).toHaveLength(1);
     expect(commentPosts()).toHaveLength(0);
+  });
+});
+
+describe('attachment records in the release bundle', () => {
+  it('names the file and the email it came from in the packet and the Confluence package', async () => {
+    const eml = makeEmlWithFiles({ from: 'a@x.example', to: 'b@x.example', subject: 'Memo', date: 'Mon, 2 Feb 2026 09:00:00 +0000' }, 'Memo attached.', [
+      { filename: 'inspection-memo.txt', mimeType: 'text/plain', data: new TextEncoder().encode(RECORD_TEXT) }
+    ]);
+    forge.addIssue('OPS-7', 'Custodian').attachments = [{ id: '951', filename: 'bridge-claim.eml', mimeType: 'message/rfc822', content: eml }];
+    const { rev } = await readyCase({ source: { type: 'JIRA_ATTACHMENT', sourceIssueKey: 'OPS-7', attachmentId: '951', nestedIndex: 0 } });
+    data(await finalize(rev));
+    const html = data(await run(getReleasePacket as Fn, { issueKey: KEY })).html as string;
+    expect(html).toContain('Record 1: inspection-memo.txt</h3>');
+    expect(html).toContain('Jira attachment: bridge-claim.eml, file inspection-memo.txt · 5 paragraphs');
+    const page = (pagePosts()[0]!.body as { body: { value: string } }).body.value;
+    expect(page).toContain('<h3>inspection-memo.txt</h3><p><em>Jira attachment: bridge-claim.eml, file inspection-memo.txt</em></p>');
+    for (const q of upheldQuotes()) expect(html).not.toContain(q);
+  });
+
+  it('adds the part number for a record that is one part of a long file', () => {
+    expect(recordSourceLine({ sourceType: 'JIRA_ATTACHMENT', attachment: { filename: 'Contract.pdf' }, part: { index: 2, total: 3 } })).toBe('Jira attachment: Contract.pdf · part 2 of 3');
+    expect(recordSourceLine({ sourceType: 'EMAIL_PASTE', part: { index: 1, total: 2 } })).toBe('Email thread · part 1 of 2');
+    expect(recordSourceLine({ sourceType: 'STRUCTURED_PASTE' })).toBe('Submitted document');
   });
 });
 

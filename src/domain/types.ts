@@ -71,6 +71,16 @@ export interface RecordAttachment {
   mimeType: string;
   size: number;
   sourceIssueKey: string;
+  /** For a file taken from inside an email attachment: the email's filename. */
+  parentFilename?: string;
+  /** For a file taken from inside an email attachment: its position inside the email. */
+  nestedIndex?: number;
+}
+
+/** Which part of a split source a record is: part `index` of `total`, counted from 1. */
+export interface RecordPart {
+  index: number;
+  total: number;
 }
 
 /** How an email thread was reduced before it became paragraphs. */
@@ -105,6 +115,8 @@ export interface ResponsiveRecord {
   paragraphs: Paragraph[];
   attachment?: RecordAttachment;
   email?: RecordEmailSummary;
+  /** Present when a long file was saved as several records. */
+  part?: RecordPart;
 }
 
 export interface RecordSummary {

@@ -71,6 +71,7 @@ import {
   recordParagraphsStandalone,
   splitEmailThreadStandalone
 } from './standaloneEmail';
+import { type StandalonePartItem, partTitleStandalone, splitIntoPartsStandalone } from './standaloneParts';
 
 export const WORKBENCH_MODULE_KEY = 'prr-workbench-project-page';
 export const ISSUE_PANEL_MODULE_KEY = 'prr-issue-compliance-panel';
@@ -1906,10 +1907,65 @@ function standaloneAiPoll(payload: Record<string, unknown>, nowIso: string): Res
 // Standalone email and attachment sources (mirror of the server's preparation)
 // ---------------------------------------------------------------------------
 
-const STANDALONE_UNSUPPORTED_FILE = 'Only .eml, .txt and .html files can be imported.';
+const STANDALONE_UNSUPPORTED_FILE = 'Only .eml, .msg, .pdf, .docx, .txt and .html files can be imported.';
 const STANDALONE_FILE_TOO_LARGE = 'This file is larger than 2 MB.';
+const STANDALONE_TOO_MANY_PARTS = 'This file would need more than 20 records. Split it before importing.';
+const STANDALONE_NOT_INSIDE_EMAIL = 'That file is not inside the email.';
+const STANDALONE_SCANNED_PDF = 'This PDF has no text layer. Scanning text from images is not supported.';
 
-const STANDALONE_ATTACHMENTS: Array<IssueAttachmentItem & { content: string }> = [
+type StandaloneKind = 'EML' | 'MSG' | 'PDF' | 'DOCX' | 'TEXT' | 'HTML';
+
+function standaloneFileKind(filename: string): StandaloneKind | null {
+  const m = /\.(eml|msg|pdf|docx|txt|html?)$/i.exec(filename);
+  if (!m) return null;
+  const ext = m[1]!.toLowerCase();
+  return ext === 'eml' ? 'EML' : ext === 'msg' ? 'MSG' : ext === 'pdf' ? 'PDF' : ext === 'docx' ? 'DOCX' : ext === 'txt' ? 'TEXT' : 'HTML';
+}
+
+/**
+ * A file the standalone preview can import. PDF and Word content is given as the text the
+ * server would extract, since the local preview does not parse binary files.
+ */
+interface StandaloneFile {
+  filename: string;
+  mimeType: string;
+  content: string;
+  /** Refusal the server would give on import (a scanned PDF). */
+  importRefusal?: string;
+}
+
+/** About 245 KB of distinct log paragraphs: saved as three records. */
+function standaloneLongLog(): string {
+  return Array.from(
+    { length: 240 },
+    (_, i) => `Log entry ${i + 1}. ` + `Crew ${i % 7} checked culvert ${i} and logged routine drainage notes for the district. `.repeat(12).trim()
+  ).join('\n\n');
+}
+
+const STANDALONE_EMAIL_WITH_FILES: StandaloneFile = {
+  filename: 'Plow 14 claim.eml',
+  mimeType: 'message/rfc822',
+  content: [
+    'From: Dana Ortiz <dana.ortiz@risk.example>',
+    'To: Marcus Hale <marcus.hale@fleet.example>',
+    'Subject: Signed repair contract',
+    'Date: Tue, 3 Feb 2026 10:05:00 +0000',
+    '',
+    'The signed repair contract and the shop notes are attached.'
+  ].join('\r\n')
+};
+
+const STANDALONE_EMAIL_FILES: StandaloneFile[] = [
+  {
+    filename: 'Contract.pdf',
+    mimeType: 'application/pdf',
+    content: 'Repair contract for trailer 14.\n\nVendor contact: vendor@repairs.example or (555) 204-7719.'
+  },
+  { filename: 'Shop notes.txt', mimeType: 'text/plain', content: 'The bracket was replaced and the trailer returned to service.' },
+  { filename: 'Damage photo.png', mimeType: 'image/png', content: '' }
+];
+
+const STANDALONE_ATTACHMENTS: Array<IssueAttachmentItem & { content: string; files?: StandaloneFile[]; importRefusal?: string }> = [
   {
     id: '700101',
     filename: 'Dispatch notes.txt',
@@ -1932,8 +1988,47 @@ const STANDALONE_ATTACHMENTS: Array<IssueAttachmentItem & { content: string }> =
     supported: false,
     refusal: STANDALONE_UNSUPPORTED_FILE,
     content: ''
+  },
+  {
+    id: '700103',
+    filename: STANDALONE_EMAIL_WITH_FILES.filename,
+    mimeType: STANDALONE_EMAIL_WITH_FILES.mimeType,
+    size: 61_408,
+    created: '',
+    authorDisplayName: 'Dana Ortiz',
+    supported: true,
+    refusal: null,
+    content: STANDALONE_EMAIL_WITH_FILES.content,
+    files: STANDALONE_EMAIL_FILES
+  },
+  {
+    id: '700104',
+    filename: 'Fleet maintenance log.txt',
+    mimeType: 'text/plain',
+    size: 251_000,
+    created: '',
+    authorDisplayName: 'Marcus Hale',
+    supported: true,
+    refusal: null,
+    content: ''
+  },
+  {
+    id: '700105',
+    filename: 'Scanned permit.pdf',
+    mimeType: 'application/pdf',
+    size: 412_877,
+    created: '',
+    authorDisplayName: 'Priya Nand',
+    supported: true,
+    refusal: null,
+    content: '',
+    importRefusal: STANDALONE_SCANNED_PDF
   }
 ];
+
+function standaloneAttachmentContent(a: (typeof STANDALONE_ATTACHMENTS)[number]): string {
+  return a.id === '700104' ? standaloneLongLog() : a.content;
+}
 
 interface StandalonePrepared {
   title: string;
@@ -1947,6 +2042,8 @@ interface StandalonePrepared {
   removedQuotedLines: number;
   email?: ResponsiveRecord['email'];
   attachment?: ResponsiveRecord['attachment'];
+  /** Files (attachments and a dropped .eml) over the record cap become numbered parts. */
+  splitIntoParts?: boolean;
 }
 
 type StandalonePrepareResult = { ok: true; prepared: StandalonePrepared } | { ok: false; res: ResolverResult<never> };
@@ -1980,6 +2077,70 @@ function standaloneEmailPrepared(
       removedQuotedLines: split.removedQuotedLines
     }
   };
+}
+
+type StandaloneFileBase = Omit<StandalonePrepared, 'title' | 'paragraphs' | 'messages' | 'removedRepeatedParagraphs' | 'removedQuotedLines' | 'email'>;
+
+function standalonePrepareFile(file: StandaloneFile, base: StandaloneFileBase, title: string | undefined): StandalonePrepareResult {
+  const kind = standaloneFileKind(file.filename);
+  if (kind === null) return { ok: false, res: { ok: false, errorCode: 'UNSUPPORTED_FILE_TYPE', message: STANDALONE_UNSUPPORTED_FILE } };
+  if (file.importRefusal) return { ok: false, res: { ok: false, errorCode: 'UNREADABLE_FILE', message: file.importRefusal } };
+  if (kind === 'EML') {
+    const eml = readEmlStandalone(file.content);
+    return { ok: true, prepared: standaloneEmailPrepared(base, splitEmailThreadStandalone(eml.body, eml.fields), title, file.filename) };
+  }
+  const paragraphs = standaloneBlocks(file.content);
+  return {
+    ok: true,
+    prepared: {
+      ...base,
+      title: title ?? file.filename,
+      paragraphs,
+      messages: [{ headerParagraph: null, paragraphs }],
+      removedRepeatedParagraphs: 0,
+      removedQuotedLines: 0
+    }
+  };
+}
+
+interface StandalonePlannedRecord {
+  paragraphs: string[];
+  title: string;
+  part?: { index: number; total: number };
+  start: { card: number; paragraph: number };
+}
+
+type StandalonePlan =
+  | { ok: true; records: StandalonePlannedRecord[]; cards: IngestPreviewMessage[] }
+  | { ok: false; res: ResolverResult<never> };
+
+/** Mirror of the server's planning: a file over the record cap becomes numbered parts. */
+function standalonePlan(prepared: StandalonePrepared): StandalonePlan {
+  const whole: StandalonePlan = {
+    ok: true,
+    records: [{ paragraphs: prepared.paragraphs, title: prepared.title, start: { card: 0, paragraph: -1 } }],
+    cards: prepared.messages
+  };
+  if (prepared.splitIntoParts !== true || utf8ByteLength(prepared.paragraphs.join('\n\n')) <= MAX_RECORD_BYTES) return whole;
+  const items: StandalonePartItem[] = [];
+  prepared.messages.forEach((m, card) => {
+    if (m.headerParagraph !== null) items.push({ text: m.headerParagraph, header: true, card });
+    for (const text of m.paragraphs) items.push({ text, header: false, card });
+  });
+  const parts = splitIntoPartsStandalone(items, MAX_RECORD_BYTES);
+  if (parts === null) return { ok: false, res: { ok: false, errorCode: 'SOURCE_TOO_LARGE', message: STANDALONE_TOO_MANY_PARTS } };
+  const cards: IngestPreviewMessage[] = prepared.messages.map((m) => ({ ...m, paragraphs: [] }));
+  const total = parts.length;
+  const records = parts.map((part, k): StandalonePlannedRecord => {
+    const first = part[0]!;
+    const start = { card: first.card, paragraph: first.header ? -1 : cards[first.card]!.paragraphs.length };
+    for (const it of part) if (!it.header) cards[it.card]!.paragraphs.push(it.text);
+    const paragraphs = part.map((it) => it.text);
+    return total === 1
+      ? { paragraphs, title: prepared.title, start }
+      : { paragraphs, title: partTitleStandalone(prepared.title, k + 1, total), part: { index: k + 1, total }, start };
+  });
+  return { ok: true, records, cards };
 }
 
 function standalonePrepare(source: IngestSourcePayload): StandalonePrepareResult {
@@ -2021,7 +2182,12 @@ function standalonePrepare(source: IngestSourcePayload): StandalonePrepareResult
         : splitEmailThreadStandalone(source.rawText);
     return {
       ok: true,
-      prepared: standaloneEmailPrepared({ sourceType: 'EMAIL_PASTE', sourceRef: 'email:paste' }, split, source.title, source.filename)
+      prepared: standaloneEmailPrepared(
+        { sourceType: 'EMAIL_PASTE', sourceRef: 'email:paste', splitIntoParts: source.format === 'EML' },
+        split,
+        source.title,
+        source.filename
+      )
     };
   }
   if (source.type === 'JIRA_ATTACHMENT') {
@@ -2030,21 +2196,48 @@ function standalonePrepare(source: IngestSourcePayload): StandalonePrepareResult
     if (!file) {
       return { ok: false, res: { ok: false, errorCode: 'ATTACHMENT_NOT_FOUND', message: 'The attachment is not on that issue.' } };
     }
-    if (!file.supported) {
+    const parentKind = standaloneFileKind(file.filename);
+    if (source.nestedIndex !== undefined && parentKind !== 'EML' && parentKind !== 'MSG') {
+      return { ok: false, res: { ok: false, errorCode: 'ATTACHMENT_NOT_FOUND', message: STANDALONE_NOT_INSIDE_EMAIL } };
+    }
+    if (parentKind === null) {
       return { ok: false, res: { ok: false, errorCode: 'UNSUPPORTED_FILE_TYPE', message: STANDALONE_UNSUPPORTED_FILE } };
     }
-    const base = {
+    const common = {
       sourceType: 'JIRA_ATTACHMENT' as const,
-      sourceRef: `attachment:${file.id}`,
-      sourceTitle: file.filename,
       custodianLabel: `Jira issue ${key}`,
-      attachment: { id: file.id, filename: file.filename, mimeType: file.mimeType, size: file.size, sourceIssueKey: key }
+      splitIntoParts: true
     };
-    if (/\.eml$/i.test(file.filename)) {
-      const eml = readEmlStandalone(file.content);
-      return { ok: true, prepared: standaloneEmailPrepared(base, splitEmailThreadStandalone(eml.body, eml.fields), source.title, file.filename) };
+    if (source.nestedIndex === undefined) {
+      const base = {
+        ...common,
+        sourceRef: `attachment:${file.id}`,
+        sourceTitle: file.filename,
+        attachment: { id: file.id, filename: file.filename, mimeType: file.mimeType, size: file.size, sourceIssueKey: key }
+      };
+      return standalonePrepareFile(
+        { filename: file.filename, mimeType: file.mimeType, content: standaloneAttachmentContent(file), ...(file.importRefusal ? { importRefusal: file.importRefusal } : {}) },
+        base,
+        source.title
+      );
     }
-    return plain({ ...base, title: source.title ?? file.filename, paragraphs: standaloneBlocks(file.content) });
+    const child = (file.files ?? [])[source.nestedIndex];
+    if (!child) return { ok: false, res: { ok: false, errorCode: 'ATTACHMENT_NOT_FOUND', message: STANDALONE_NOT_INSIDE_EMAIL } };
+    const base = {
+      ...common,
+      sourceRef: `attachment:${file.id}:${source.nestedIndex}`,
+      sourceTitle: child.filename,
+      attachment: {
+        id: file.id,
+        filename: child.filename,
+        mimeType: child.mimeType,
+        size: utf8ByteLength(child.content),
+        sourceIssueKey: key,
+        parentFilename: file.filename,
+        nestedIndex: source.nestedIndex
+      }
+    };
+    return standalonePrepareFile(child, base, source.title);
   }
   if (source.type === 'JIRA_ISSUE_THREAD') {
     const srcKey = source.sourceIssueKey.trim().toUpperCase();
@@ -2271,28 +2464,36 @@ function handleStandaloneResolver<T>(
       const prep = standalonePrepare(source);
       if (!prep.ok) return prep.res;
       const prepared = prep.prepared;
-      const recordCheck = standaloneCheckRecord(prepared.paragraphs);
-      if (recordCheck) return recordCheck;
+      const plan = standalonePlan(prepared);
+      if (!plan.ok) return plan.res;
+      for (const planned of plan.records) {
+        const recordCheck = standaloneCheckRecord(planned.paragraphs);
+        if (recordCheck) return recordCheck;
+      }
 
-      const recordId = `rec-${Date.now().toString(36)}-${check.data.records.length + 1}`;
-      const built = buildRecordFromParagraphs(
-        issueKey,
-        recordId,
-        prepared.title || 'Ingested record',
-        prepared.custodianLabel,
-        prepared.sourceType,
-        prepared.sourceRef,
-        prepared.paragraphs,
-        nowIso
-      );
-      const record: ResponsiveRecord = {
-        ...built,
-        ...(prepared.sourceTitle ? { sourceTitle: prepared.sourceTitle } : {}),
-        ...(prepared.attachment ? { attachment: prepared.attachment } : {}),
-        ...(prepared.email ? { email: prepared.email } : {})
-      };
-      const findings = scanStandalonePii(record);
-      check.data.records = [...check.data.records, record];
+      const baseId = `rec-${Date.now().toString(36)}-${check.data.records.length + 1}`;
+      const records: ResponsiveRecord[] = plan.records.map((planned) => {
+        const recordId = planned.part ? `${baseId}-p${planned.part.index}` : baseId;
+        const built = buildRecordFromParagraphs(
+          issueKey,
+          recordId,
+          planned.title || 'Ingested record',
+          prepared.custodianLabel,
+          prepared.sourceType,
+          prepared.sourceRef,
+          planned.paragraphs,
+          nowIso
+        );
+        return {
+          ...built,
+          ...(prepared.sourceTitle ? { sourceTitle: prepared.sourceTitle } : {}),
+          ...(prepared.attachment ? { attachment: prepared.attachment } : {}),
+          ...(prepared.email ? { email: prepared.email } : {}),
+          ...(planned.part ? { part: planned.part } : {})
+        };
+      });
+      const findings = records.flatMap((record) => scanStandalonePii(record));
+      check.data.records = [...check.data.records, ...records];
       check.data.findings = [...check.data.findings, ...findings];
       check.data.case = {
         ...check.data.case,
@@ -2300,20 +2501,21 @@ function handleStandaloneResolver<T>(
         revision: check.data.case.revision + 1,
         records: [
           ...check.data.case.records,
-          {
+          ...records.map((record) => ({
             recordId: record.recordId,
             title: record.title,
             sourceType: record.sourceType,
             sourceHash: record.sourceHash,
             paragraphCount: record.paragraphs.length
-          }
+          }))
         ]
       };
       recomputeStandaloneConflicts(check.data);
 
       const res: IngestResult = {
-        recordId: record.recordId,
-        paragraphCount: record.paragraphs.length,
+        recordId: records[0]!.recordId,
+        recordIds: records.map((r) => r.recordId),
+        paragraphCount: records.reduce((n, r) => n + r.paragraphs.length, 0),
         findingsCount: findings.length,
         activeConflicts: check.data.conflicts.filter((c) => c.status === 'ACTIVE').length,
         view: toBundleView(check.data)
@@ -2332,15 +2534,31 @@ function handleStandaloneResolver<T>(
       if (!source) return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Ingestion source is required.' };
       const prep = standalonePrepare(source);
       if (!prep.ok) return prep.res;
-      const recordCheck = standaloneCheckRecord(prep.prepared.paragraphs);
-      if (recordCheck) return recordCheck;
+      const plan = standalonePlan(prep.prepared);
+      if (!plan.ok) return plan.res;
+      for (const planned of plan.records) {
+        const recordCheck = standaloneCheckRecord(planned.paragraphs);
+        if (recordCheck) return recordCheck;
+      }
+      const bytes = plan.records.map((r) => utf8ByteLength(r.paragraphs.join('\n\n')));
       const preview: IngestPreview = {
         title: prep.prepared.title,
-        messages: prep.prepared.messages,
+        messages: plan.cards,
         removedRepeatedParagraphs: prep.prepared.removedRepeatedParagraphs,
         removedQuotedLines: prep.prepared.removedQuotedLines,
-        normalizedBytes: utf8ByteLength(prep.prepared.paragraphs.join('\n\n')),
-        paragraphCount: prep.prepared.paragraphs.length
+        normalizedBytes: bytes.reduce((n, b) => n + b, 0),
+        paragraphCount: plan.records.reduce((n, r) => n + r.paragraphs.length, 0),
+        parts:
+          plan.records.length > 1
+            ? plan.records.map((r, k) => ({
+                index: k + 1,
+                total: plan.records.length,
+                title: r.title,
+                paragraphCount: r.paragraphs.length,
+                normalizedBytes: bytes[k]!,
+                start: r.start
+              }))
+            : []
       };
       return { ok: true, data: preview as T };
     }
@@ -2352,7 +2570,25 @@ function handleStandaloneResolver<T>(
       if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(sourceKey)) {
         return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Invalid sourceIssueKey: malformed.' };
       }
-      const items: IssueAttachmentItem[] = STANDALONE_ATTACHMENTS.map(({ content: _content, ...item }) => ({ ...item }));
+      const items: IssueAttachmentItem[] = STANDALONE_ATTACHMENTS.map(({ content: _content, files, importRefusal: _refusal, ...item }) => ({
+        ...item,
+        ...(files
+          ? {
+              children: files.map((f, index) => {
+                const supported = standaloneFileKind(f.filename) !== null;
+                return {
+                  parentId: item.id,
+                  index,
+                  filename: f.filename,
+                  mimeType: f.mimeType,
+                  size: f.filename.endsWith('.png') ? 183_220 : utf8ByteLength(f.content),
+                  supported,
+                  refusal: supported ? null : STANDALONE_UNSUPPORTED_FILE
+                };
+              })
+            }
+          : {})
+      }));
       return { ok: true, data: { items } as T };
     }
 

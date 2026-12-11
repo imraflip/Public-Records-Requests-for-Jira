@@ -122,7 +122,7 @@ test.describe('Email and attachment ingestion', () => {
     await page.getByTestId('preview-back').click();
     await expect(page.getByTestId('eml-drop-zone')).toContainText('Loaded claim.eml');
     await page.getByTestId('eml-file-input').setInputFiles({ name: 'other.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
-    await expect(page.getByTestId('eml-file-note')).toHaveText('Only .eml files can be dropped here. Use Jira attachment for .txt and .html files.');
+    await expect(page.getByTestId('eml-file-note')).toHaveText('Only .eml files can be dropped here. Use Jira attachment for other files.');
     await page.getByTestId('eml-file-input').setInputFiles({ name: 'claim.eml', mimeType: 'message/rfc822', buffer: Buffer.from(EML) });
     await expect(cards).toHaveCount(2);
   });
@@ -142,12 +142,12 @@ test.describe('Email and attachment ingestion', () => {
     await page.getByTestId('load-attachments').click();
 
     const items = page.getByTestId('attachment-item');
-    await expect(items).toHaveCount(2);
+    await expect(items).toHaveCount(5);
     await expect(items.nth(0)).toContainText('Dispatch notes.txt');
     await expect(items.nth(0)).toContainText('Priya Nand');
     await expect(items.nth(1)).toContainText('Scene photo.png');
     await expect(items.nth(1).getByRole('radio')).toBeDisabled();
-    await expect(items.nth(1).getByTestId('attachment-refusal')).toHaveText('Only .eml, .txt and .html files can be imported.');
+    await expect(items.nth(1).getByTestId('attachment-refusal')).toHaveText('Only .eml, .msg, .pdf, .docx, .txt and .html files can be imported.');
 
     await items.nth(0).getByRole('radio').check();
     await page.getByTestId('ingest-primary').click();
@@ -160,6 +160,56 @@ test.describe('Email and attachment ingestion', () => {
 
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(page.getByTestId('original-source-pane').getByTestId('record-source-label')).toHaveText('Jira attachment: Dispatch notes.txt');
+  });
+
+  test('Jira attachment: files inside an email are listed under it and import with the email in the label', async ({ page }) => {
+    await openIngest(page);
+    await page.getByTestId('ingest-tab-JIRA_ATTACHMENT').click();
+    await page.getByTestId('load-attachments').click();
+    const children = page.getByTestId('attachment-child');
+    await expect(children).toHaveCount(3);
+    await expect(children.nth(0)).toContainText('Contract.pdf');
+    await expect(children.nth(0)).toContainText('inside Plow 14 claim.eml');
+    await expect(children.nth(0)).toHaveClass(/prr-attachment-nested/);
+    await expect(children.nth(2)).toContainText('Damage photo.png');
+    await expect(children.nth(2).getByRole('radio')).toBeDisabled();
+    await expect(children.nth(2).getByTestId('attachment-refusal')).toHaveText('Only .eml, .msg, .pdf, .docx, .txt and .html files can be imported.');
+
+    await children.nth(0).getByRole('radio').check();
+    await page.getByTestId('ingest-primary').click();
+    await expect(page.getByTestId('email-card').nth(0)).toContainText('vendor@repairs.example');
+    await expect(page.getByTestId('preview-title')).toHaveValue('Contract.pdf');
+    await expect(page.getByTestId('ingest-parts')).toHaveCount(0);
+    await page.getByTestId('ingest-primary').click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByTestId('original-source-pane').getByTestId('record-source-label')).toHaveText('Jira attachment: Plow 14 claim.eml, file Contract.pdf');
+  });
+
+  test('Jira attachment: a long file previews as 3 records with part markers and saves 3 record tabs', async ({ page }) => {
+    await openIngest(page);
+    await page.getByTestId('ingest-tab-JIRA_ATTACHMENT').click();
+    await page.getByTestId('load-attachments').click();
+    await page.getByTestId('attachment-item').filter({ hasText: 'Fleet maintenance log.txt' }).getByRole('radio').check();
+    await page.getByTestId('ingest-primary').click();
+    await expect(page.getByTestId('ingest-parts')).toHaveText('This file will be saved as 3 records.');
+    const markers = page.getByTestId('part-marker');
+    await expect(markers).toHaveText(['Part 1 of 3', 'Part 2 of 3', 'Part 3 of 3']);
+    await page.getByTestId('preview-title').fill('Fleet log');
+    await page.getByTestId('ingest-primary').click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    for (const n of [1, 2, 3]) await expect(page.getByRole('tab', { name: new RegExp(`Fleet log, part ${n} of 3`) })).toBeVisible();
+    await page.getByRole('tab', { name: /Fleet log, part 2 of 3/ }).click();
+    await expect(page.getByTestId('original-source-pane').locator('[data-paragraph-id="P-01"]')).toBeVisible();
+  });
+
+  test('Jira attachment: a scanned PDF is refused with the sentence and nothing is saved', async ({ page }) => {
+    await openIngest(page);
+    await page.getByTestId('ingest-tab-JIRA_ATTACHMENT').click();
+    await page.getByTestId('load-attachments').click();
+    await page.getByTestId('attachment-item').filter({ hasText: 'Scanned permit.pdf' }).getByRole('radio').check();
+    await page.getByTestId('ingest-primary').click();
+    await expect(page.getByTestId('ingest-error')).toContainText('This PDF has no text layer. Scanning text from images is not supported.');
+    await expect(page.getByTestId('ingest-preview')).toHaveCount(0);
   });
 
   test('the sample email record on the hold case carries its label and PII hits', async ({ page }) => {

@@ -32,6 +32,16 @@ export interface RecordAttachment {
   mimeType: string;
   size: number;
   sourceIssueKey: string;
+  /** For a file taken from inside an email attachment: the email's filename. */
+  parentFilename?: string;
+  /** For a file taken from inside an email attachment: its position inside the email. */
+  nestedIndex?: number;
+}
+
+/** Which part of a split file a record is, counted from 1. */
+export interface RecordPart {
+  index: number;
+  total: number;
 }
 
 export interface RecordEmailSummary {
@@ -166,6 +176,7 @@ export interface ResponsiveRecord {
   paragraphs: Paragraph[];
   attachment?: RecordAttachment;
   email?: RecordEmailSummary;
+  part?: RecordPart;
 }
 
 export interface RecordSummary {
@@ -443,6 +454,8 @@ export interface WorkspaceBootstrap {
 
 export interface IngestResult {
   recordId: string;
+  /** Every saved record: one, or one per part of a long file. */
+  recordIds: string[];
   paragraphCount: number;
   findingsCount: number;
   activeConflicts: number;
@@ -470,7 +483,7 @@ export type IngestSourcePayload =
   | { type: 'STRUCTURED_PASTE'; title: string; custodianLabel?: string; rawText: string }
   | { type: 'EMAIL_PASTE'; title?: string; rawText: string; format: 'PASTE' | 'EML'; filename?: string }
   | { type: 'JIRA_ISSUE_THREAD'; sourceIssueKey: string }
-  | { type: 'JIRA_ATTACHMENT'; sourceIssueKey: string; attachmentId: string; title?: string }
+  | { type: 'JIRA_ATTACHMENT'; sourceIssueKey: string; attachmentId: string; nestedIndex?: number; title?: string }
   | { type: 'CONFLUENCE_PAGE'; pageId: string };
 
 /** One preview card: an email message, or the whole text of a plain file. */
@@ -485,6 +498,16 @@ export interface IngestPreviewMessage {
   paragraphs: string[];
 }
 
+/** One record of a file that will be saved as several. `start.paragraph` is -1 when the part starts at the card's header. */
+export interface IngestPreviewPart {
+  index: number;
+  total: number;
+  title: string;
+  paragraphCount: number;
+  normalizedBytes: number;
+  start: { card: number; paragraph: number };
+}
+
 export interface IngestPreview {
   title: string;
   messages: IngestPreviewMessage[];
@@ -492,6 +515,19 @@ export interface IngestPreview {
   removedQuotedLines: number;
   normalizedBytes: number;
   paragraphCount: number;
+  /** One entry per record when the file will be saved as several records; empty otherwise. */
+  parts: IngestPreviewPart[];
+}
+
+/** A file inside an email attachment, listed under it. */
+export interface NestedAttachmentItem {
+  parentId: string;
+  index: number;
+  filename: string;
+  mimeType: string;
+  size: number;
+  supported: boolean;
+  refusal: string | null;
 }
 
 export interface IssueAttachmentItem {
@@ -504,6 +540,10 @@ export interface IssueAttachmentItem {
   supported: boolean;
   /** Why the file cannot be imported; null when it can. */
   refusal: string | null;
+  /** Files inside an email attachment (one level). */
+  children?: NestedAttachmentItem[];
+  /** Shown instead of the children when they were not read for this list. */
+  childrenNote?: string;
 }
 
 /** Largest attachment, dropped `.eml` or pasted email the server reads. */

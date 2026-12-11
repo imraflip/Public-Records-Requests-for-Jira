@@ -195,6 +195,48 @@ describe('email records', () => {
   });
 });
 
+describe('records saved as parts', () => {
+  it('accepts a Rovo proposal and an AI review candidate on a part 2 paragraph with exact quotes', async () => {
+    const created = await createCase(liveActor(), { mode: 'CREATE_ISSUE', requestTitle: 'Long log case' });
+    const issueKey = created.case.issueKey;
+    const filler = Array.from({ length: 120 }, (_, i) => `Log entry ${i + 1}. ` + `Routine culvert inspection notes for the district crew. `.repeat(18).trim());
+    filler.splice(115, 0, MEDICAL, SSN_PARA);
+    forge.site.issues.get(issueKey)!.attachments = [{ id: '901', filename: 'log.txt', mimeType: 'text/plain', content: filler.join('\n\n') }];
+    const ingested = await ingestRecord(liveActor(), {
+      issueKey,
+      expectedCaseRevision: created.revision,
+      source: { type: 'JIRA_ATTACHMENT', sourceIssueKey: issueKey, attachmentId: '901' }
+    });
+    expect(ingested.recordIds).toHaveLength(2);
+    const part2 = (ingested.view.records as Array<{ recordId: string; part?: { index: number }; paragraphs: Array<{ id: string; text: string }> }>).find((r) => r.part?.index === 2)!;
+    const medical = part2.paragraphs.find((p) => p.text === MEDICAL)!;
+    const ssn = part2.paragraphs.find((p) => p.text === SSN_PARA)!;
+    expect(medical).toBeDefined();
+
+    const viaRovo = await rovoHandler(
+      { issueKey, recordId: part2.recordId, paragraphId: ssn.id, exactQuote: '412-55-8192', exemptionCode: 'b(6)', rationale: RATIONALE },
+      { moduleKey: 'prr-propose-redaction', principal: { accountId: ACCOUNT_ID }, extension: { project: { key: PROJECT_KEY } } }
+    );
+    expect(viaRovo).toMatchObject({ ok: true });
+
+    llm.replies = [];
+    const responder = (req: { messages: Array<{ role: string; content: string }> }) =>
+      req.messages[1]!.content.includes(`[${medical.id}]`) ? reply(cand(medical.id, 'on medical leave after knee surgery')) : reply();
+    for (let k = 0; k < 20; k += 1) llm.replies.push(responder);
+    const job = await startAndRun(issueKey, part2.recordId);
+    expect(job).toMatchObject({ status: 'DONE', proposed: 1, dropped: 0 });
+    const items = await redactions(issueKey);
+    expect(items.map((r) => [r.source, r.recordId, r.paragraphId, r.humanDecision, r.exactQuote])).toEqual([
+      ['ROVO_AGENT', part2.recordId, ssn.id, 'PENDING', '412-55-8192'],
+      ['AI_REVIEW', part2.recordId, medical.id, 'PENDING', 'on medical leave after knee surgery']
+    ]);
+    for (const r of items) {
+      const text = part2.paragraphs.find((p) => p.id === r.paragraphId)!.text;
+      expect(text.slice(r.startOffset, r.endOffset)).toBe(r.exactQuote);
+    }
+  });
+});
+
 describe('AI review worker', () => {
   it('reviews in groups of up to 12 paragraphs and reports progress per group', async () => {
     const paragraphs = Array.from({ length: 30 }, (_, i) => `Culvert maintenance paragraph number ${i + 1} with routine notes.`);

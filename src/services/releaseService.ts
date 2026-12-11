@@ -162,7 +162,11 @@ export function buildDocumentInput(bundle: CaseBundle, receipt: ReleaseReceipt, 
       recordId: r.recordId,
       title: r.title,
       sourceType: r.sourceType,
-      paragraphs: projectRedactedRecord(r, bundle.redactions).paragraphs
+      paragraphs: projectRedactedRecord(r, bundle.redactions).paragraphs,
+      ...(r.attachment !== undefined
+        ? { attachment: { filename: r.attachment.filename, ...(r.attachment.parentFilename !== undefined ? { parentFilename: r.attachment.parentFilename } : {}) } }
+        : {}),
+      ...(r.part !== undefined ? { part: { index: r.part.index, total: r.part.total } } : {})
     })),
     vaughn,
     receipt: {

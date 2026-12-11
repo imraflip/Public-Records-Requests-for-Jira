@@ -886,6 +886,8 @@ function compareRecordsByIngestionOrder(a: ResponsiveRecord, b: ResponsiveRecord
   if (a.importedAt !== b.importedAt) {
     return a.importedAt < b.importedAt ? -1 : 1;
   }
+  // Parts of one file are saved together with the same time: keep them in part order.
+  if (a.part !== undefined && b.part !== undefined && a.sourceRef === b.sourceRef) return a.part.index - b.part.index;
   return a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0;
 }
 

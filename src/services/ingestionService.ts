@@ -3,8 +3,7 @@
  * issue thread, a Jira issue attachment, or a Confluence page, plus the ingest preview,
  * PII rescans and the Confluence and attachment pickers.
  */
-import PostalMime from 'postal-mime';
-import type { PiiFinding, PrrCase, RecordAttachment, RecordEmailSummary, RecordSummary, ResponsiveRecord, SourceType } from '../domain/types';
+import type { PiiFinding, PrrCase, RecordAttachment, RecordEmailSummary, RecordPart, RecordSummary, ResponsiveRecord, SourceType } from '../domain/types';
 import { DomainError } from '../domain/types';
 import {
   MAX_RECORD_BYTES,
@@ -13,8 +12,10 @@ import {
   normalizeRecord,
   sanitizeText,
   sha256Hex,
+  splitIntoBlocks,
   xhtmlStorageToText
 } from '../domain/normalizer';
+import { type PartItem, MAX_RECORD_PARTS, partTitle, splitIntoParts } from '../domain/recordParts';
 import {
   type EmailHeaderFields,
   type EmailMessage,
@@ -23,6 +24,18 @@ import {
   newestSubject,
   splitEmailThread
 } from '../domain/emailThread';
+import {
+  type SourceFileKind,
+  UNSUPPORTED_FILE_MESSAGE,
+  htmlFileToText,
+  isEmailKind,
+  readDocx,
+  readEmail,
+  readEml,
+  readPdf,
+  sourceFileKind,
+  utf8Text
+} from './fileReaders';
 import { mergeRescan, scanRecord } from '../domain/piiRadar';
 import {
   batchDeleteAll,
@@ -74,8 +87,16 @@ export const MAX_CONFLUENCE_XHTML_BYTES = 1_048_576;
 export const MAX_SOURCE_FILE_BYTES = 2_097_152;
 export const FILE_TOO_LARGE_MESSAGE = 'This file is larger than 2 MB.';
 export const PASTE_TOO_LARGE_MESSAGE = 'The pasted email is larger than 2 MB.';
-export const UNSUPPORTED_FILE_MESSAGE = 'Only .eml, .txt and .html files can be imported.';
+export { UNSUPPORTED_FILE_MESSAGE, htmlFileToText, readEml, sourceFileKind, type SourceFileKind };
 export const DEFAULT_EMAIL_TITLE = 'Email thread';
+export const TOO_MANY_PARTS_MESSAGE = 'This file would need more than 20 records. Split it before importing.';
+export const NOT_INSIDE_EMAIL_MESSAGE = 'That file is not inside the email.';
+export const OPEN_EMAIL_NOTE = 'Open this email to see its attachments.';
+export const UNREADABLE_EMAIL_NOTE = 'The files inside this email could not be listed.';
+/** Emails whose attached files one attachment list reads; later emails show `OPEN_EMAIL_NOTE`. */
+export const MAX_EMAILS_LISTED = 10;
+/** Highest `nestedIndex` accepted: a file's position inside its email. */
+const MAX_NESTED_INDEX = 99;
 const PAGE_ID_PATTERN = /^\d{1,20}$/;
 const ATTACHMENT_ID_PATTERN = /^\d{1,20}$/;
 const MAX_CURSOR_LENGTH = 2_048;
@@ -84,7 +105,7 @@ type IngestSource =
   | { type: 'STRUCTURED_PASTE'; title: string; custodianLabel?: string; rawText: string }
   | { type: 'EMAIL_PASTE'; title?: string; rawText: string; format: 'PASTE' | 'EML'; filename?: string }
   | { type: 'JIRA_ISSUE_THREAD'; sourceIssueKey: string }
-  | { type: 'JIRA_ATTACHMENT'; sourceIssueKey: string; attachmentId: string; title?: string }
+  | { type: 'JIRA_ATTACHMENT'; sourceIssueKey: string; attachmentId: string; nestedIndex?: number; title?: string }
   | { type: 'CONFLUENCE_PAGE'; pageId: string };
 
 /** One preview card: an email message, or the whole text of a plain file or page. */
@@ -106,30 +127,22 @@ export interface PreparedSource {
   email?: RecordEmailSummary;
   /** Email messages as the preview shows them; absent for sources that are not email. */
   messages?: EmailMessage[];
-}
-
-export type SourceFileKind = 'EML' | 'TEXT' | 'HTML';
-
-/** Supported attachment kinds by extension (case-insensitive); null for anything else. */
-export function sourceFileKind(filename: string): SourceFileKind | null {
-  const dot = filename.lastIndexOf('.');
-  if (dot === -1) return null;
-  switch (filename.slice(dot + 1).toLowerCase()) {
-    case 'eml':
-      return 'EML';
-    case 'txt':
-      return 'TEXT';
-    case 'html':
-    case 'htm':
-      return 'HTML';
-    default:
-      return null;
-  }
+  /** True for files (Jira attachments and a dropped `.eml`): text over the record cap becomes numbered parts. */
+  splitIntoParts?: boolean;
 }
 
 function boundedTitle(t: string): string {
   const clean = sanitizeText(t).trim();
   return clean.length > MAX_TITLE_LENGTH ? clean.slice(0, MAX_TITLE_LENGTH).trim() : clean;
+}
+
+function nestedIndexField(s: Record<string, unknown>): number | undefined {
+  const v = s.nestedIndex;
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > MAX_NESTED_INDEX) {
+    throw invalidPayload('source.nestedIndex', `expected an integer from 0 to ${MAX_NESTED_INDEX}`);
+  }
+  return v;
 }
 
 function parseSource(raw: unknown): IngestSource {
@@ -161,10 +174,12 @@ function parseSource(raw: unknown): IngestSource {
       return { type: 'JIRA_ISSUE_THREAD', sourceIssueKey: issueKeyField(s, 'sourceIssueKey') };
     case 'JIRA_ATTACHMENT': {
       const title = stringField(s, 'title', { max: MAX_TITLE_LENGTH, optional: true });
+      const nestedIndex = nestedIndexField(s);
       return {
         type: 'JIRA_ATTACHMENT',
         sourceIssueKey: issueKeyField(s, 'sourceIssueKey'),
         attachmentId: patternField(s, 'attachmentId', ATTACHMENT_ID_PATTERN),
+        ...(nestedIndex !== undefined ? { nestedIndex } : {}),
         ...(title !== undefined ? { title } : {})
       };
     }
@@ -178,73 +193,6 @@ function parseSource(raw: unknown): IngestSource {
 // ---------------------------------------------------------------------------
 // Email and file sources
 // ---------------------------------------------------------------------------
-
-type ParsedAddress = { name?: string; address?: string; group?: ParsedAddress[] };
-
-function formatAddress(a: ParsedAddress | undefined): string {
-  if (a === undefined) return '';
-  const name = (a.name ?? '').trim();
-  if (Array.isArray(a.group)) {
-    const members = a.group.map(formatAddress).filter((m) => m.length > 0).join(', ');
-    return name.length > 0 ? `${name}: ${members}` : members;
-  }
-  const address = (a.address ?? '').trim();
-  if (name.length > 0 && address.length > 0 && name !== address) return `${name} <${address}>`;
-  return address.length > 0 ? address : name;
-}
-
-function formatAddressList(list: ParsedAddress[] | undefined): string {
-  return (list ?? []).map(formatAddress).filter((m) => m.length > 0).join(', ');
-}
-
-/** Drops the `<head>` element (title, metadata) of a full HTML document before conversion. */
-function dropHtmlHead(html: string): string {
-  const lower = html.toLowerCase();
-  let open = lower.indexOf('<head');
-  while (open !== -1) {
-    const next = lower.charCodeAt(open + 5);
-    // `<header` and other longer names are not the head element.
-    if (next === 0x3e || next === 0x20 || next === 0x09 || next === 0x0a || next === 0x0d || next === 0x2f) break;
-    open = lower.indexOf('<head', open + 5);
-  }
-  if (open === -1) return html;
-  const close = lower.indexOf('</head>', open);
-  return close === -1 ? html : html.slice(0, open) + html.slice(close + '</head>'.length);
-}
-
-export function htmlFileToText(html: string): string {
-  return xhtmlStorageToText(dropHtmlHead(html));
-}
-
-/** UTF-8 text of a file; a byte order mark is dropped and invalid bytes become U+FFFD. */
-function utf8Text(bytes: Uint8Array): string {
-  return new TextDecoder('utf-8').decode(bytes);
-}
-
-/**
- * Headers and body of an `.eml` message. The text part is preferred; an HTML-only body is
- * converted like a Confluence page. Attachments inside the message are ignored.
- */
-export async function readEml(raw: string | Uint8Array): Promise<{ fields: EmailHeaderFields; body: string }> {
-  let email: Awaited<ReturnType<typeof PostalMime.parse>>;
-  try {
-    email = await PostalMime.parse(raw);
-  } catch {
-    throw new ServiceError('UNREADABLE_FILE', 'This email file could not be read.');
-  }
-  const rawDate = email.headers.find((h) => h.key === 'date')?.value ?? email.date ?? '';
-  const fields: EmailHeaderFields = {
-    from: formatAddress(email.from as ParsedAddress | undefined),
-    to: formatAddressList(email.to as ParsedAddress[] | undefined),
-    cc: formatAddressList(email.cc as ParsedAddress[] | undefined),
-    sent: rawDate,
-    subject: email.subject ?? ''
-  };
-  const text = typeof email.text === 'string' ? email.text : '';
-  if (text.trim().length > 0) return { fields, body: text };
-  const html = typeof email.html === 'string' ? email.html : '';
-  return { fields, body: html.length > 0 ? htmlFileToText(html) : '' };
-}
 
 function emailPrepared(base: Omit<PreparedSource, 'rawText' | 'email' | 'messages' | 'title'>, split: ReturnType<typeof splitEmailThread>, title: string): PreparedSource {
   return {
@@ -281,7 +229,8 @@ async function prepareEmailPaste(source: Extract<IngestSource, { type: 'EMAIL_PA
       ? await readEml(source.rawText).then(({ fields, body }) => splitEmailThread(body, fields))
       : splitEmailThread(source.rawText);
   return emailPrepared(
-    { sourceType: 'EMAIL_PASTE', sourceRef: 'email:paste' },
+    // A dropped file is split into parts like an attachment; pasted text keeps the single-record cap.
+    { sourceType: 'EMAIL_PASTE', sourceRef: 'email:paste', splitIntoParts: source.format === 'EML' },
     split,
     source.title ?? defaultEmailTitle(split.messages, source.filename)
   );
@@ -293,35 +242,90 @@ function findAttachment(list: readonly IssueAttachmentMeta[], attachmentId: stri
   return found;
 }
 
+function notInsideEmail(): ServiceError {
+  return new ServiceError('ATTACHMENT_NOT_FOUND', NOT_INSIDE_EMAIL_MESSAGE);
+}
+
 function tooLarge(actualBytes: number): ServiceError {
   return new ServiceError('SOURCE_TOO_LARGE', FILE_TOO_LARGE_MESSAGE, { actualBytes, maxBytes: MAX_SOURCE_FILE_BYTES });
+}
+
+type FileBase = Omit<PreparedSource, 'rawText' | 'title' | 'email' | 'messages'>;
+
+/** Converts one file's bytes by kind: emails become messages, the rest plain record text. */
+async function prepareFile(kind: SourceFileKind, bytes: Uint8Array, filename: string, base: FileBase, title: string | undefined): Promise<PreparedSource> {
+  if (isEmailKind(kind)) {
+    const { fields, body } = await readEmail(kind, bytes);
+    const split = splitEmailThread(body, fields);
+    return emailPrepared(base, split, title ?? defaultEmailTitle(split.messages, filename));
+  }
+  let rawText: string;
+  switch (kind) {
+    case 'PDF':
+      rawText = await readPdf(bytes);
+      break;
+    case 'DOCX':
+      rawText = await readDocx(bytes);
+      break;
+    case 'HTML':
+      rawText = htmlFileToText(utf8Text(bytes));
+      break;
+    case 'TEXT':
+      rawText = utf8Text(bytes);
+      break;
+  }
+  return { ...base, rawText, title: title ?? boundedTitle(filename) };
 }
 
 async function prepareAttachment(source: Extract<IngestSource, { type: 'JIRA_ATTACHMENT' }>): Promise<PreparedSource> {
   const key = source.sourceIssueKey;
   const meta = findAttachment(await listAttachmentsAsUser(key), source.attachmentId);
   const kind = sourceFileKind(meta.filename);
+  if (source.nestedIndex !== undefined && kind !== null && !isEmailKind(kind)) throw notInsideEmail();
   if (kind === null) throw new ServiceError('UNSUPPORTED_FILE_TYPE', UNSUPPORTED_FILE_MESSAGE);
   // Checked on the metadata before anything is downloaded, then again on the real length.
   if (meta.size > MAX_SOURCE_FILE_BYTES) throw tooLarge(meta.size);
   const bytes = await getAttachmentContent(meta.id);
   if (bytes.byteLength > MAX_SOURCE_FILE_BYTES) throw tooLarge(bytes.byteLength);
 
-  const base = {
+  const common = {
     sourceType: 'JIRA_ATTACHMENT' as const,
-    sourceRef: `attachment:${meta.id}`,
-    sourceTitle: meta.filename,
     sourceUrl: `/browse/${key}`,
     custodianLabel: `Jira issue ${key}`,
-    attachment: { id: meta.id, filename: meta.filename, mimeType: meta.mimeType, size: bytes.byteLength, sourceIssueKey: key }
+    splitIntoParts: true
   };
-  if (kind === 'EML') {
-    const { fields, body } = await readEml(bytes);
-    const split = splitEmailThread(body, fields);
-    return emailPrepared(base, split, source.title ?? defaultEmailTitle(split.messages, meta.filename));
+  if (source.nestedIndex === undefined) {
+    const base: FileBase = {
+      ...common,
+      sourceRef: `attachment:${meta.id}`,
+      sourceTitle: meta.filename,
+      attachment: { id: meta.id, filename: meta.filename, mimeType: meta.mimeType, size: bytes.byteLength, sourceIssueKey: key }
+    };
+    return prepareFile(kind, bytes, meta.filename, base, source.title);
   }
-  const text = utf8Text(bytes);
-  return { ...base, rawText: kind === 'HTML' ? htmlFileToText(text) : text, title: source.title ?? boundedTitle(meta.filename) };
+
+  // A file inside the email: the email was downloaded again as the user; one level only.
+  const { files } = await readEmail(kind as 'EML' | 'MSG', bytes);
+  const child = files[source.nestedIndex];
+  if (child === undefined) throw notInsideEmail();
+  const childKind = sourceFileKind(child.filename);
+  if (childKind === null) throw new ServiceError('UNSUPPORTED_FILE_TYPE', UNSUPPORTED_FILE_MESSAGE);
+  if (child.content.byteLength > MAX_SOURCE_FILE_BYTES) throw tooLarge(child.content.byteLength);
+  const base: FileBase = {
+    ...common,
+    sourceRef: `attachment:${meta.id}:${source.nestedIndex}`,
+    sourceTitle: child.filename,
+    attachment: {
+      id: meta.id,
+      filename: child.filename,
+      mimeType: child.mimeType,
+      size: child.content.byteLength,
+      sourceIssueKey: key,
+      parentFilename: meta.filename,
+      nestedIndex: source.nestedIndex
+    }
+  };
+  return prepareFile(childKind, child.content, child.filename, base, source.title);
 }
 
 /** Jira thread text: summary, description, then each comment prefixed with its author's display name. */
@@ -407,7 +411,10 @@ export async function prepareSource(source: IngestSource): Promise<PreparedSourc
 }
 
 export interface IngestResult {
+  /** The first saved record (part 1 when the source was split). */
   recordId: string;
+  /** Every saved record in order: one, or one per part. */
+  recordIds: string[];
   paragraphCount: number;
   findingsCount: number;
   activeConflicts: number;
@@ -415,12 +422,16 @@ export interface IngestResult {
 }
 
 /** Turns a prepared source into the immutable record, or throws the same refusals for preview and save. */
-export function normalizePrepared(prepared: PreparedSource, ids: { recordId: string; issueKey: string; actor: ActorContext }): ResponsiveRecord {
+export function normalizePrepared(
+  prepared: PreparedSource,
+  ids: { recordId: string; issueKey: string; actor: ActorContext },
+  piece?: { rawText: string; title: string; part?: RecordPart }
+): ResponsiveRecord {
   const normalized = normalizeRecord({
     recordId: ids.recordId,
     issueKey: ids.issueKey,
-    rawText: prepared.rawText,
-    title: prepared.title,
+    rawText: piece?.rawText ?? prepared.rawText,
+    title: piece?.title ?? prepared.title,
     sourceType: prepared.sourceType,
     sourceRef: prepared.sourceRef,
     importedAt: ids.actor.nowIso,
@@ -429,7 +440,8 @@ export function normalizePrepared(prepared: PreparedSource, ids: { recordId: str
     ...(prepared.sourceTitle !== undefined ? { sourceTitle: prepared.sourceTitle } : {}),
     ...(prepared.sourceUrl !== undefined ? { sourceUrl: prepared.sourceUrl } : {}),
     ...(prepared.attachment !== undefined ? { attachment: prepared.attachment } : {}),
-    ...(prepared.email !== undefined ? { email: prepared.email } : {})
+    ...(prepared.email !== undefined ? { email: prepared.email } : {}),
+    ...(piece?.part !== undefined ? { part: piece.part } : {})
   });
   if (!normalized.ok) {
     if (normalized.errorCode === 'RECORD_EXCEEDS_100KB_LIMIT') {
@@ -443,13 +455,88 @@ export function normalizePrepared(prepared: PreparedSource, ids: { recordId: str
   return normalized.record;
 }
 
+/** Where a part starts in the preview cards: a card index and a paragraph in it, or -1 for the card's header. */
+export interface PartStart {
+  card: number;
+  paragraph: number;
+}
+
+/** One record to save: the whole source, or one numbered part of it. */
+export interface PlannedRecord {
+  rawText: string;
+  title: string;
+  part?: RecordPart;
+  start: PartStart;
+}
+
+/** What saving a prepared source writes, and the preview cards that show exactly those paragraphs. */
+export interface PlannedSource {
+  records: PlannedRecord[];
+  /** Card contents when the source was split (oversized paragraphs already cut); null otherwise. */
+  splitCards: PreviewMessage[] | null;
+}
+
+function partItems(prepared: PreparedSource): PartItem[] {
+  if (prepared.messages === undefined) {
+    return splitIntoBlocks(sanitizeText(prepared.rawText)).map((text) => ({ text, header: false, card: 0 }));
+  }
+  const items: PartItem[] = [];
+  prepared.messages.forEach((m, card) => {
+    items.push({ text: emailHeaderParagraph(m, card), header: true, card });
+    for (const text of m.paragraphs) items.push({ text, header: false, card });
+  });
+  return items;
+}
+
+/**
+ * A file whose text is over the record cap becomes numbered parts that each fit it; every
+ * other source is one record and keeps the cap's refusal in the normalizer.
+ */
+export function planRecords(prepared: PreparedSource): PlannedSource {
+  const whole: PlannedSource = { records: [{ rawText: prepared.rawText, title: prepared.title, start: { card: 0, paragraph: -1 } }], splitCards: null };
+  if (prepared.splitIntoParts !== true || Buffer.byteLength(prepared.rawText, 'utf8') <= MAX_RECORD_BYTES) return whole;
+
+  const items = partItems(prepared);
+  const parts = splitIntoParts(items);
+  if (parts === null) {
+    throw new ServiceError('SOURCE_TOO_LARGE', TOO_MANY_PARTS_MESSAGE, { maxRecords: MAX_RECORD_PARTS });
+  }
+  const cards: PreviewMessage[] =
+    prepared.messages === undefined
+      ? [{ headerParagraph: null, paragraphs: [] }]
+      : prepared.messages.map((m, index) => ({ ...m, headerParagraph: emailHeaderParagraph(m, index), paragraphs: [] }));
+  const total = parts.length;
+  const records = parts.map((items, k): PlannedRecord => {
+    const first = items[0]!;
+    const start: PartStart = { card: first.card, paragraph: first.header ? -1 : cards[first.card]!.paragraphs.length };
+    for (const it of items) if (!it.header) cards[it.card]!.paragraphs.push(it.text);
+    const rawText = items.map((it) => it.text).join('\n\n');
+    return total === 1
+      ? { rawText, title: prepared.title, start }
+      : { rawText, title: partTitle(prepared.title, k + 1, total, MAX_TITLE_LENGTH), part: { index: k + 1, total }, start };
+  });
+  return { records, splitCards: cards };
+}
+
+export interface IngestPreviewPart {
+  index: number;
+  total: number;
+  title: string;
+  paragraphCount: number;
+  normalizedBytes: number;
+  start: PartStart;
+}
+
 export interface IngestPreview {
   title: string;
   messages: PreviewMessage[];
   removedRepeatedParagraphs: number;
   removedQuotedLines: number;
+  /** Totals over every record that saving would write. */
   normalizedBytes: number;
   paragraphCount: number;
+  /** One entry per record when the source will be saved as several records; empty otherwise. */
+  parts: IngestPreviewPart[];
 }
 
 /** Preview cards: email messages with their header paragraph, else one card with the record's paragraphs. */
@@ -465,8 +552,8 @@ async function requireWritableCase(issueKey: string): Promise<void> {
 }
 
 /**
- * Runs the same preparation and normalization as `ingestRecord` and saves nothing, so the
- * officer sees exactly the paragraphs that saving the same source would store.
+ * Runs the same preparation, planning and normalization as `ingestRecord` and saves nothing,
+ * so the officer sees exactly the paragraphs, and the parts, that saving the same source stores.
  */
 export async function previewIngestSource(actor: ActorContext, raw: unknown): Promise<IngestPreview> {
   const p = payloadObject(raw);
@@ -476,25 +563,87 @@ export async function previewIngestSource(actor: ActorContext, raw: unknown): Pr
   await authorizeIssue(issueKey, 'SENSITIVE');
   await requireWritableCase(issueKey);
   const prepared = await prepareSource(source);
-  const record = normalizePrepared(prepared, { recordId: 'rec-preview', issueKey, actor });
+  const plan = planRecords(prepared);
+  const records = plan.records.map((r) => normalizePrepared(prepared, { recordId: 'rec-preview', issueKey, actor }, r));
+  const first = records[0]!;
   return {
-    title: record.title,
-    messages: previewMessages(prepared, record),
+    title: prepared.splitIntoParts === true && plan.records.length > 1 ? boundedTitle(prepared.title) : first.title,
+    messages: plan.splitCards ?? previewMessages(prepared, first),
     removedRepeatedParagraphs: prepared.email?.removedRepeatedParagraphs ?? 0,
     removedQuotedLines: prepared.email?.removedQuotedLines ?? 0,
-    normalizedBytes: record.byteLength,
-    paragraphCount: record.paragraphs.length
+    normalizedBytes: records.reduce((sum, r) => sum + r.byteLength, 0),
+    paragraphCount: records.reduce((sum, r) => sum + r.paragraphs.length, 0),
+    parts:
+      records.length > 1
+        ? records.map((r, k) => ({
+            index: k + 1,
+            total: records.length,
+            title: r.title,
+            paragraphCount: r.paragraphs.length,
+            normalizedBytes: r.byteLength,
+            start: plan.records[k]!.start
+          }))
+        : []
   };
 }
 
-export interface AttachmentListItem extends IssueAttachmentMeta {
-  /** True for `.eml`, `.txt`, `.html` and `.htm`. */
+/** A file inside an email attachment, listed under it. */
+export interface NestedAttachmentItem {
+  parentId: string;
+  /** Position inside the email; send it back as `nestedIndex`. */
+  index: number;
+  filename: string;
+  mimeType: string;
+  size: number;
   supported: boolean;
-  /** Why the file cannot be imported (type first, then size); null when it can. */
   refusal: string | null;
 }
 
-/** Attachments of `sourceIssueKey`, read as the user, for an officer who may edit the case. */
+export interface AttachmentListItem extends IssueAttachmentMeta {
+  /** True for `.eml`, `.msg`, `.pdf`, `.docx`, `.txt`, `.html` and `.htm`. */
+  supported: boolean;
+  /** Why the file cannot be imported (type first, then size); null when it can. */
+  refusal: string | null;
+  /** Files inside an email attachment (one level); absent for other files. */
+  children?: NestedAttachmentItem[];
+  /** Shown instead of children when they were not read for this list. */
+  childrenNote?: string;
+}
+
+function refusalFor(filename: string, size: number): { supported: boolean; refusal: string | null } {
+  const supported = sourceFileKind(filename) !== null;
+  return { supported, refusal: !supported ? UNSUPPORTED_FILE_MESSAGE : size > MAX_SOURCE_FILE_BYTES ? FILE_TOO_LARGE_MESSAGE : null };
+}
+
+async function emailChildren(a: IssueAttachmentMeta, kind: 'EML' | 'MSG'): Promise<Pick<AttachmentListItem, 'children' | 'childrenNote'>> {
+  let bytes: Uint8Array;
+  try {
+    bytes = await getAttachmentContent(a.id);
+  } catch {
+    return { children: [], childrenNote: UNREADABLE_EMAIL_NOTE };
+  }
+  if (bytes.byteLength > MAX_SOURCE_FILE_BYTES) return {};
+  try {
+    const { files } = await readEmail(kind, bytes);
+    return {
+      children: files.map((f, index) => ({
+        parentId: a.id,
+        index,
+        filename: f.filename,
+        mimeType: f.mimeType,
+        size: f.content.byteLength,
+        ...refusalFor(f.filename, f.content.byteLength)
+      }))
+    };
+  } catch {
+    return { children: [], childrenNote: UNREADABLE_EMAIL_NOTE };
+  }
+}
+
+/**
+ * Attachments of `sourceIssueKey`, read as the user, for an officer who may edit the case.
+ * For up to 10 email attachments of 2 MB or less, the files inside each email are listed too.
+ */
 export async function listIssueAttachments(_actor: ActorContext, raw: unknown): Promise<{ items: AttachmentListItem[] }> {
   const p = payloadObject(raw);
   const caseIssueKey = issueKeyField(p, 'caseIssueKey');
@@ -502,18 +651,23 @@ export async function listIssueAttachments(_actor: ActorContext, raw: unknown): 
 
   await authorizeIssue(caseIssueKey, 'SENSITIVE');
   await requireWritableCase(caseIssueKey);
-  const items = (await listAttachmentsAsUser(sourceIssueKey)).map((a): AttachmentListItem => {
-    const supported = sourceFileKind(a.filename) !== null;
-    const refusal = !supported ? UNSUPPORTED_FILE_MESSAGE : a.size > MAX_SOURCE_FILE_BYTES ? FILE_TOO_LARGE_MESSAGE : null;
-    return { ...a, supported, refusal };
+  let emailsRead = 0;
+  const pending = (await listAttachmentsAsUser(sourceIssueKey)).map(async (a): Promise<AttachmentListItem> => {
+    const item: AttachmentListItem = { ...a, ...refusalFor(a.filename, a.size) };
+    const kind = sourceFileKind(a.filename);
+    if (!isEmailKind(kind) || a.size > MAX_SOURCE_FILE_BYTES) return item;
+    emailsRead += 1;
+    if (emailsRead > MAX_EMAILS_LISTED) return { ...item, childrenNote: OPEN_EMAIL_NOTE };
+    return { ...item, ...(await emailChildren(a, kind)) };
   });
-  return { items };
+  return { items: await Promise.all(pending) };
 }
 
 /**
- * Record-first ingestion: the record and its findings are written, then the case
- * revision is claimed. If anything before or during the claim fails, the keys just
- * written are deleted so no orphan record is left for the case's prefix scan.
+ * Record-first ingestion: the records (one, or one per part) and their findings are written,
+ * then the case revision is claimed once. If anything before or during the claim fails, every
+ * key just written is deleted, so the case gets all parts or none and no orphan record is
+ * left for the case's prefix scan.
  */
 export async function ingestRecord(actor: ActorContext, raw: unknown): Promise<IngestResult> {
   const p = payloadObject(raw);
@@ -525,15 +679,23 @@ export async function ingestRecord(actor: ActorContext, raw: unknown): Promise<I
   const loaded = await loadForMutation(issueKey, expected);
   assertWritable(loaded.bundle.case);
   const prepared = await prepareSource(source);
+  const plan = planRecords(prepared);
 
-  const recordId = deriveRecordId({ issueKey, sourceType: prepared.sourceType, sourceRef: prepared.sourceRef, importedAt: actor.nowIso });
-  const record: ResponsiveRecord = normalizePrepared(prepared, { recordId, issueKey, actor });
-  const findings = scanRecord(record);
+  const records: ResponsiveRecord[] = plan.records.map((planned) => {
+    const recordId = deriveRecordId({
+      issueKey,
+      sourceType: prepared.sourceType,
+      sourceRef: planned.part === undefined ? prepared.sourceRef : `${prepared.sourceRef}#part-${planned.part.index}`,
+      importedAt: actor.nowIso
+    });
+    return normalizePrepared(prepared, { recordId, issueKey, actor }, planned);
+  });
+  const findings = records.map((r) => scanRecord(r));
 
   const hashKey = await getOrCreateHashKey();
   const { ledger, changed } = recomputeConflicts({
     issueKey,
-    records: [...loaded.bundle.records, record],
+    records: [...loaded.bundle.records, ...records],
     redactions: loaded.bundle.redactions,
     existing: loaded.bundle.conflicts,
     precedents: await listAllPrecedents(),
@@ -541,23 +703,28 @@ export async function ingestRecord(actor: ActorContext, raw: unknown): Promise<I
     nowIso: actor.nowIso
   });
 
-  const summary: RecordSummary = {
-    recordId,
+  const summaries: RecordSummary[] = records.map((record) => ({
+    recordId: record.recordId,
     title: record.title,
     sourceType: record.sourceType,
     sourceHash: record.sourceHash,
     paragraphCount: record.paragraphs.length
-  };
+  }));
   const c = loaded.bundle.case;
-  const nextCase: PrrCase = { ...c, status: c.status === 'INTAKE' ? 'GATHERING' : c.status, records: [...c.records, summary] };
+  const nextCase: PrrCase = { ...c, status: c.status === 'INTAKE' ? 'GATHERING' : c.status, records: [...c.records, ...summaries] };
 
-  await putRecordOnce(record);
+  const written: string[] = [];
   try {
-    await putFindings(issueKey, recordId, findings, 0);
+    for (let k = 0; k < records.length; k += 1) {
+      const record = records[k]!;
+      written.push(prrKeys.record(issueKey, record.recordId), prrKeys.findings(issueKey, record.recordId));
+      await putRecordOnce(record);
+      await putFindings(issueKey, record.recordId, findings[k]!, 0);
+    }
     await putCase(nextCase, loaded.revisions.case);
   } catch (err) {
     try {
-      await batchDeleteAll([prrKeys.record(issueKey, recordId), prrKeys.findings(issueKey, recordId)]);
+      await batchDeleteAll(written);
     } catch {
       // The original failure is the one the caller needs; a failed cleanup is retried by the case cascade.
     }
@@ -566,9 +733,10 @@ export async function ingestRecord(actor: ActorContext, raw: unknown): Promise<I
   if (changed) await putConflicts(issueKey, ledger, loaded.revisions.conflicts);
 
   return {
-    recordId,
-    paragraphCount: record.paragraphs.length,
-    findingsCount: findings.length,
+    recordId: records[0]!.recordId,
+    recordIds: records.map((r) => r.recordId),
+    paragraphCount: records.reduce((sum, r) => sum + r.paragraphs.length, 0),
+    findingsCount: findings.reduce((sum, f) => sum + f.length, 0),
     activeConflicts: ledger.filter((x) => x.status === 'ACTIVE').length,
     view: await freshCaseView(issueKey, hashKey, actor.nowIso)
   };
