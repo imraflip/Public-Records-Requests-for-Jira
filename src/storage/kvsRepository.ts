@@ -14,13 +14,16 @@ import type {
   PrecedentConflict,
   PrecedentEntry,
   PrrCase,
+  RecordRefusals,
   RedactionItem,
+  RefusalCode,
+  RefusalCounter,
   ReleaseDelivery,
   ReleaseReceipt,
   ResponsiveRecord,
   VersionedList
 } from '../domain/types';
-import { DomainError } from '../domain/types';
+import { DomainError, REFUSAL_CODES } from '../domain/types';
 import { assertHashKey } from '../domain/normalizer';
 
 // ---------------------------------------------------------------------------
@@ -111,6 +114,11 @@ export const prrKeys = Object.freeze({
     assertValidIssueKey(issueKey);
     return checked(`prr:receipt:${issueKey}`);
   },
+  refusals: (issueKey: string, recordId: string): string => {
+    assertValidIssueKey(issueKey);
+    assertIdSegment(recordId, 'recordId');
+    return checked(`prr:refusals:${issueKey}:${recordId}`);
+  },
   demoIndex: (): string => 'prr:demo:index',
   gateSeen: (projectKey: string): string => {
     assertValidProjectKey(projectKey);
@@ -134,6 +142,10 @@ export const prrKeys = Object.freeze({
   redactionsPrefix: (issueKey: string): string => {
     assertValidIssueKey(issueKey);
     return `prr:redactions:${issueKey}:`;
+  },
+  refusalsPrefix: (issueKey: string): string => {
+    assertValidIssueKey(issueKey);
+    return `prr:refusals:${issueKey}:`;
   },
   precedentPrefix: (): string => 'prr:precedent:'
 });
@@ -556,6 +568,54 @@ export async function clearGateSeen(projectKey: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Refused agent proposals (counts by error code only; reset and untrack delete them)
+// ---------------------------------------------------------------------------
+
+function countOf(v: unknown): number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0;
+}
+
+/**
+ * Adds one refusal to a record's counter. A plain read then write: two refusals
+ * landing at the same moment can lose one increment, which is acceptable for a
+ * visible count that is never used as evidence or as a gate.
+ */
+export async function recordRefusal(issueKey: string, recordId: string, code: RefusalCode): Promise<RefusalCounter> {
+  const key = prrKeys.refusals(issueKey, recordId);
+  const current = await kvs.get<RefusalCounter>(key);
+  const byCode: Partial<Record<RefusalCode, number>> = {};
+  for (const c of REFUSAL_CODES) {
+    const n = countOf(current?.byCode?.[c]);
+    if (n > 0) byCode[c] = n;
+  }
+  byCode[code] = (byCode[code] ?? 0) + 1;
+  const next: RefusalCounter = { total: countOf(current?.total) + 1, byCode };
+  await kvs.set(key, next);
+  return next;
+}
+
+/** Quote not exact (including an empty quote) vs. wrong paragraph or exemption code. */
+export function summarizeRefusals(counter: RefusalCounter | null | undefined): RecordRefusals {
+  const by = counter?.byCode ?? {};
+  return {
+    quote: countOf(by.NON_VERBATIM_QUOTE) + countOf(by.EMPTY_QUOTE),
+    other: countOf(by.INVALID_EXEMPTION_CODE) + countOf(by.PARAGRAPH_NOT_FOUND)
+  };
+}
+
+/** Non-zero refusal summaries keyed by record ID (strongly consistent batch read). */
+export async function getRefusalSummaries(issueKey: string, recordIds: readonly string[]): Promise<Record<string, RecordRefusals>> {
+  const out: Record<string, RecordRefusals> = {};
+  if (recordIds.length === 0) return out;
+  const counters = await batchGetAll<RefusalCounter>(recordIds.map((id) => prrKeys.refusals(issueKey, id)));
+  for (const id of recordIds) {
+    const summary = summarizeRefusals(counters.get(prrKeys.refusals(issueKey, id)));
+    if (summary.quote > 0 || summary.other > 0) out[id] = summary;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Delivery metadata & closure (outside the sealed payload)
 // ---------------------------------------------------------------------------
 
@@ -776,24 +836,26 @@ export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBu
 }
 
 /**
- * Deletes every record/findings/redactions key for the case, then the conflict
+ * Deletes every record/findings/redactions/refusals key for the case, then the conflict
  * ledger, the receipt, and finally the case. Precedent removal is a separate call.
  */
 export async function deleteCaseCascade(issueKey: string, options: { maxPages?: number } = {}): Promise<{ deletedKeys: number }> {
-  const [caseRecord, recordEntries, findingEntries, redactionEntries] = await Promise.all([
+  const [caseRecord, recordEntries, findingEntries, redactionEntries, refusalEntries] = await Promise.all([
     kvs.get<PrrCase>(prrKeys.case(issueKey)),
     queryAllByPrefix<unknown>(prrKeys.recordPrefix(issueKey), options),
     queryAllByPrefix<unknown>(prrKeys.findingsPrefix(issueKey), options),
-    queryAllByPrefix<unknown>(prrKeys.redactionsPrefix(issueKey), options)
+    queryAllByPrefix<unknown>(prrKeys.redactionsPrefix(issueKey), options),
+    queryAllByPrefix<unknown>(prrKeys.refusalsPrefix(issueKey), options)
   ]);
   const keys = new Set<string>();
-  for (const group of [recordEntries, findingEntries, redactionEntries]) {
+  for (const group of [recordEntries, findingEntries, redactionEntries, refusalEntries]) {
     for (const r of group) keys.add(r.key);
   }
   for (const s of caseRecord?.records ?? []) {
     keys.add(prrKeys.record(issueKey, s.recordId));
     keys.add(prrKeys.findings(issueKey, s.recordId));
     keys.add(prrKeys.redactions(issueKey, s.recordId));
+    keys.add(prrKeys.refusals(issueKey, s.recordId));
   }
   await batchDeleteAll([...keys]);
   await Promise.all([kvs.delete(prrKeys.conflicts(issueKey)), kvs.delete(prrKeys.receipt(issueKey))]);

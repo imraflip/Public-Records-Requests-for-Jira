@@ -48,7 +48,7 @@ async function seedDemoCases() {
 beforeEach(() => forge.reset());
 
 describe('manifest & prompt-as-resource packaging contract', () => {
-  it('declares rovo:agent, 5 actions on rovo-action-router, and prompt-as-resource with zero rovo:skill or app.rovo', () => {
+  it('declares rovo:agent, 5 actions on rovo-action-router, prompt-as-resource, and the coupled skill and app.rovo', () => {
     const manifest = readFileSync(join(ROOT, 'manifest.yml'), 'utf8');
     expect(manifest).toContain('rovo:agent:');
     expect(manifest).toContain('key: prr-officer-agent');
@@ -60,11 +60,11 @@ describe('manifest & prompt-as-resource packaging contract', () => {
     expect(manifest).toContain('key: rovo-prompt');
     expect(manifest).toContain('path: prompts');
 
-    // Coupled rule: both rovo:skill and app.rovo are absent.
-    expect(manifest).not.toMatch(/^\s*rovo:skill:/m);
-    expect(manifest).not.toMatch(/^\s*skills:/m);
-    expect(manifest).not.toMatch(/^\s+rovo:\s*$/m);
-    expect(existsSync(join(ROOT, 'skills'))).toBe(false);
+    // Coupled rule (both present here): rovo:skill ships with app.rovo and the agent uses the skill.
+    expect(manifest).toMatch(/^  rovo:skill:$/m);
+    expect(manifest).toMatch(/^  rovo:$/m);
+    expect(manifest).toMatch(/^      skills:\n        - foia-redaction-review$/m);
+    expect(existsSync(join(ROOT, 'skills', 'foia-redaction-review', 'SKILL.md'))).toBe(true);
 
     // All 5 action keys declared and routed to rovo-action-router.
     for (const key of ROVO_ACTION_KEYS) {
@@ -365,10 +365,14 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
       validExemptionCodes: [...VALID_EXEMPTION_CODES]
     });
 
-    expect(forge.kvsCalls.writes.length).toBe(writesBefore);
+    // The redaction store is untouched; only the per-record refusal counter is written.
+    expect(forge.kvsCalls.writes.slice(writesBefore)).toEqual([
+      `prr:refusals:${bridgeKey}:${record.recordId}`,
+      `prr:refusals:${bridgeKey}:${record.recordId}`
+    ]);
   });
 
-  it('rejects invalid exemption codes, unknown paragraphs, and quote-leaking rationales without writing to KVS', async () => {
+  it('rejects invalid exemption codes, unknown paragraphs, and quote-leaking rationales without touching the redaction store', async () => {
     const { bridgeKey } = await seedDemoCases();
     const loaded = await loadCaseBundle(bridgeKey);
     const record = loaded!.bundle.records[0]!;
@@ -434,7 +438,11 @@ describe('prr-propose-redaction — Constitutional Boundary & Self-Correction', 
     expect(JSON.stringify(leakyRationale)).not.toContain('412-55-8192');
     expect(JSON.stringify(leakyRationale)).not.toContain('412558192');
 
-    expect(forge.kvsCalls.writes.length).toBe(writesBefore);
+    // Wrong code and wrong paragraph are counted; a quote-leaking rationale is not.
+    expect(forge.kvsCalls.writes.slice(writesBefore)).toEqual([
+      `prr:refusals:${bridgeKey}:${record.recordId}`,
+      `prr:refusals:${bridgeKey}:${record.recordId}`
+    ]);
   });
 
   it('sanitizes invisible chars in exactQuote and constitutionally forces source=ROVO_AGENT & humanDecision=PENDING', async () => {

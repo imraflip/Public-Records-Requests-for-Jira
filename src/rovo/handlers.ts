@@ -6,7 +6,8 @@
  * - Zero @forge/api or @forge/kvs direct imports; delegates to caseService and kvsRepository.
  * - Zero paths can set humanDecision to UPHELD/REJECTED, modify holds/extensions, or seal a release.
  * - Non-verbatim quotes, invalid exemptions, and quote-leaking rationales return self-correcting
- *   error payloads without mutating KVS or echoing withheld quotes.
+ *   error payloads without touching the redaction store or echoing withheld quotes. Four refusal
+ *   codes only increment a per-record counter (error codes only, see countRefusal).
  */
 import type {
   CaseBundle,
@@ -14,6 +15,7 @@ import type {
   PrecedentConflict,
   PrecedentEntry,
   RedactionItem,
+  RefusalCode,
   ResponsiveRecord
 } from '../domain/types';
 import { DomainError, isSealedStatus } from '../domain/types';
@@ -44,7 +46,8 @@ import {
   getConflicts,
   getOrCreateHashKey,
   listAllPrecedents,
-  loadCaseBundle
+  loadCaseBundle,
+  recordRefusal
 } from '../storage/kvsRepository';
 import {
   type ActorContext,
@@ -655,6 +658,20 @@ function buildProposalId(
   return `${withCode}-${existingForRecord.length + 1}`;
 }
 
+/**
+ * Counts a refused proposal on its record, best effort. Called only after the
+ * caller passed the permission check and the case and record were found. A
+ * counter failure is logged by error name only and never changes the response;
+ * the redaction store is never touched here.
+ */
+async function countRefusal(issueKey: string, recordId: string, code: RefusalCode): Promise<void> {
+  try {
+    await recordRefusal(issueKey, recordId, code);
+  } catch (err) {
+    console.error('PRR refusal counter write failed', err instanceof Error ? err.name : typeof err);
+  }
+}
+
 export async function handleProposeRedaction(actor: RovoActorContext, raw: unknown): Promise<RovoActionResult> {
   const p = payloadObject(raw);
   const issueKey = issueKeyField(p);
@@ -702,6 +719,7 @@ export async function handleProposeRedaction(actor: RovoActorContext, raw: unkno
 
     const paragraph = record.paragraphs.find((par) => par.id === paragraphId);
     if (paragraph === undefined) {
+      await countRefusal(issueKey, recordId, 'PARAGRAPH_NOT_FOUND');
       return {
         ok: false,
         errorCode: 'PARAGRAPH_NOT_FOUND',
@@ -715,6 +733,7 @@ export async function handleProposeRedaction(actor: RovoActorContext, raw: unkno
     const verified = verifyVerbatimQuote(paragraph.text, sanitizedQuote);
     if (!verified.ok) {
       const code = verified.errorCode === 'EMPTY_QUOTE' ? 'EMPTY_QUOTE' : 'NON_VERBATIM_QUOTE';
+      await countRefusal(issueKey, recordId, code);
       return {
         ok: false,
         errorCode: code,
@@ -730,6 +749,7 @@ export async function handleProposeRedaction(actor: RovoActorContext, raw: unkno
 
     const candidateCode = rawExemptionCode.trim();
     if (!isValidExemptionCode(candidateCode)) {
+      await countRefusal(issueKey, recordId, 'INVALID_EXEMPTION_CODE');
       return {
         ok: false,
         errorCode: 'INVALID_EXEMPTION_CODE',

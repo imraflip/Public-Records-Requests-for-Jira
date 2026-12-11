@@ -591,6 +591,8 @@ interface StandaloneCaseData {
   redactions: RedactionItem[];
   conflicts: PrecedentConflict[];
   receipt: CaseBundleView['receipt'];
+  /** Sample refused-suggestion counts so the preview can show the record note. */
+  refusals?: CaseBundleView['refusals'];
 }
 
 interface StandaloneState {
@@ -1176,7 +1178,8 @@ function toBundleView(data: StandaloneCaseData): CaseBundleView {
     clock: computeStandaloneClock(data.case),
     gates: evaluateStandaloneGates(data),
     receipt: data.receipt,
-    revision: data.case.revision
+    revision: data.case.revision,
+    ...(data.refusals !== undefined ? { refusals: data.refusals } : {})
   };
 }
 
@@ -1514,7 +1517,8 @@ function seedStandaloneCases(): SeedResult {
         }
       ],
       conflicts: [],
-      receipt: null
+      receipt: null,
+      refusals: { [rec.recordId]: { quote: 2, other: 1 } }
     };
     recomputeStandaloneConflicts(data);
     return data;

@@ -28,6 +28,28 @@ modules:
         - prr-search-precedents
         - prr-propose-redaction
         - prr-draft-requester-response
+      skills:
+        - foia-redaction-review
+  rovo:skill:
+    - key: foia-redaction-review
+      source:
+        dir: skills/foia-redaction-review
+      dependencies:
+        tools:
+          - prr-get-case-context
+          - prr-read-record-paragraphs
+          - prr-search-precedents
+          - prr-propose-redaction
+          - prr-draft-requester-response
+  rovo:mcp:
+    - key: prr-records-tools
+      name: Public Records Tools
+      tools:
+        - prr-get-case-context
+        - prr-read-record-paragraphs
+        - prr-search-precedents
+        - prr-propose-redaction
+        - prr-draft-requester-response
   action:
     - key: prr-get-case-context
       name: Get Public Records Case Context
@@ -155,6 +177,14 @@ resources:
   - key: rovo-prompt
     path: prompts
 app:
+  rovo:
+    tag: prr
+    description: Review public records for exempt text and propose exact-quote redactions for a person to approve.
+    keywords:
+      - public records
+      - redaction
+      - foia
+      - exemptions
   runtime:
     name: nodejs24.x
     memoryMB: 256

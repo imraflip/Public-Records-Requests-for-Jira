@@ -1340,6 +1340,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
             <div className="prr-split-grid">
               <OriginalSourcePane
                 record={activeRecord}
+                refusals={activeRecord ? bundle.refusals?.[activeRecord.recordId] : undefined}
                 allCaseRedactions={bundle.redactions}
                 recordFindings={recordFindings}
                 recordRedactions={recordRedactions}

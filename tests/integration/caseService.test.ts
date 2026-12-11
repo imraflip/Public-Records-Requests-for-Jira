@@ -289,7 +289,7 @@ describe('permission tiers', () => {
   it('getCaseBundle returns the view without receipt internals', async () => {
     const { view } = await caseWithRecord();
     const bundle = data(await run(getCaseBundle as Fn, { issueKey: KEY }));
-    expect(Object.keys(bundle).sort()).toEqual(['case', 'clock', 'conflicts', 'findings', 'gateAttachment', 'gates', 'receipt', 'records', 'redactions', 'revision']);
+    expect(Object.keys(bundle).sort()).toEqual(['case', 'clock', 'conflicts', 'findings', 'gateAttachment', 'gates', 'receipt', 'records', 'redactions', 'refusals', 'revision']);
     expect(bundle.revision).toBe(view.revision);
     expect(bundle.receipt).toBeNull();
   });

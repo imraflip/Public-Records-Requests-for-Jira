@@ -424,6 +424,28 @@ export interface GateMissingMarker {
 /** SEEN: the validator ran here. NOT_SEEN: no evidence yet. MISSING: Jira closed a blocked case. */
 export type GateAttachment = 'SEEN' | 'NOT_SEEN' | 'MISSING';
 
+/** Agent proposal refusals that are counted per record (never the quote, rationale or caller). */
+export type RefusalCode = 'NON_VERBATIM_QUOTE' | 'EMPTY_QUOTE' | 'INVALID_EXEMPTION_CODE' | 'PARAGRAPH_NOT_FOUND';
+
+export const REFUSAL_CODES: readonly RefusalCode[] = Object.freeze([
+  'NON_VERBATIM_QUOTE',
+  'EMPTY_QUOTE',
+  'INVALID_EXEMPTION_CODE',
+  'PARAGRAPH_NOT_FOUND'
+]);
+
+/** Stored at `prr:refusals:{issueKey}:{recordId}`. */
+export interface RefusalCounter {
+  total: number;
+  byCode: Partial<Record<RefusalCode, number>>;
+}
+
+/** What the workbench shows per record: quote not exact (incl. empty) vs. wrong paragraph or code. */
+export interface RecordRefusals {
+  quote: number;
+  other: number;
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------

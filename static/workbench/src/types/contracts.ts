@@ -325,6 +325,14 @@ export interface CaseBundleView {
   receipt: ReceiptView | null;
   revision: number;
   gateAttachment?: GateAttachment;
+  /** Refused agent suggestions per record ID, non-zero only. Editors only. */
+  refusals?: Record<string, RecordRefusals>;
+}
+
+/** Quote not exact (including empty) vs. wrong paragraph or exemption code. */
+export interface RecordRefusals {
+  quote: number;
+  other: number;
 }
 
 export interface CaseSummaryView {

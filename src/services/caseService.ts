@@ -15,6 +15,7 @@ import type {
   PiiFinding,
   PrecedentConflict,
   PrrCase,
+  RecordRefusals,
   RedactionItem,
   ReleaseDelivery,
   ResponsiveRecord,
@@ -39,6 +40,7 @@ import {
   getCase,
   getDemoIndex,
   getGateAttachment,
+  getRefusalSummaries,
   getOrCreateHashKey,
   listAllPrecedents,
   listCases,
@@ -319,6 +321,8 @@ export interface CaseView {
   receipt: ReceiptView | null;
   /** Whether the closure gate is known to run in this case's project. */
   gateAttachment?: GateAttachment;
+  /** Refused agent proposals per record, non-zero only (editor bundle only, never in summaries). */
+  refusals?: Record<string, RecordRefusals>;
 }
 
 export type CaseBundleView = CaseView & { revision: number };
@@ -422,10 +426,24 @@ function withGate<T extends { gateAttachment?: GateAttachment }>(view: T, gate: 
   return view;
 }
 
+/** Counter reads never fail a view: an unreadable counter leaves the field out. */
+async function refusalsOrUndefined(issueKey: string, recordIds: readonly string[]): Promise<Record<string, RecordRefusals> | undefined> {
+  try {
+    return await getRefusalSummaries(issueKey, recordIds);
+  } catch (err) {
+    console.error('PRR refusal counter read failed', err instanceof Error ? err.name : typeof err);
+    return undefined;
+  }
+}
+
+/** The full editor view. Callers authorize the SENSITIVE tier first, so refusal counts never reach a browse-only user. */
 export async function freshCaseView(issueKey: string, hashKey: string, nowIso: string): Promise<CaseBundleView> {
   const [loaded, gate] = await Promise.all([loadCaseBundle(issueKey), gateAttachmentOrUndefined(issueKey)]);
   if (loaded === null) throw caseNotFound();
-  return withGate(buildCaseView(loaded.bundle, hashKey, nowIso), gate);
+  const view = withGate(buildCaseView(loaded.bundle, hashKey, nowIso), gate);
+  const refusals = await refusalsOrUndefined(issueKey, loaded.bundle.records.map((r) => r.recordId));
+  if (refusals !== undefined) view.refusals = refusals;
+  return view;
 }
 
 // ---------------------------------------------------------------------------

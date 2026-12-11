@@ -3,6 +3,7 @@ import type {
   ExemptionCode,
   PiiFinding,
   PrecedentConflict,
+  RecordRefusals,
   RedactionItem,
   ResponsiveRecord
 } from '../types/contracts';
@@ -20,6 +21,7 @@ import {
 } from '../utils/redactionProjection';
 import { PrrIcon } from './Icons';
 import { AI_DISCLAIMER, isSampleProposal, pendingChipLabel, pendingProposalLabel } from '../utils/proposalLabels';
+import { refusalNoteLines } from '../utils/refusalNote';
 
 export interface NonVerbatimFeedback {
   paragraphId: string;
@@ -29,6 +31,8 @@ export interface NonVerbatimFeedback {
 
 export interface OriginalSourcePaneProps {
   record: ResponsiveRecord | null;
+  /** Refused agent suggestions on this record (editor bundle only). */
+  refusals?: RecordRefusals | undefined;
   allCaseRedactions: readonly RedactionItem[];
   recordFindings: readonly PiiFinding[];
   recordRedactions: readonly RedactionItem[];
@@ -124,6 +128,7 @@ function formatOfficerName(
 
 export function OriginalSourcePane({
   record,
+  refusals,
   allCaseRedactions,
   recordFindings,
   recordRedactions,
@@ -150,6 +155,7 @@ export function OriginalSourcePane({
   const [piiDraft, setPiiDraft] = useState<PiiActionDraft | null>(null);
   const [proposalDraft, setProposalDraft] = useState<ProposalActionDraft | null>(null);
   const [conflictDraft, setConflictDraft] = useState<ConflictAckDraft | null>(null);
+  const refusalLines = refusalNoteLines(refusals);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -329,6 +335,12 @@ export function OriginalSourcePane({
             {record.custodianLabel ? <span>Custodian: {record.custodianLabel}</span> : null}
             <span className="prr-mono">{record.byteLength.toLocaleString()} bytes</span>
           </div>
+          {refusalLines.length > 0 ? (
+            <p className="prr-refusal-note" data-testid="refusal-note" role="note">
+              <PrrIcon name="shield" label="" />
+              <span>{refusalLines.join(' ')}</span>
+            </p>
+          ) : null}
           {recordRedactions.some(
             (r) => r.humanDecision === 'PENDING' && (r.source === 'ROVO_AGENT' || r.source === 'SAMPLE_PROPOSAL')
           ) ? (
