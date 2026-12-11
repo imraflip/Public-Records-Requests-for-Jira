@@ -109,6 +109,14 @@ function relativeWikiUrl(webui: string | null): string | undefined {
 async function prepareSource(source: IngestSource): Promise<PreparedSource> {
   switch (source.type) {
     case 'STRUCTURED_PASTE': {
+      const actualBytes = Buffer.byteLength(source.rawText, 'utf8');
+      if (actualBytes > MAX_RECORD_BYTES) {
+        throw new DomainError(
+          'RECORD_EXCEEDS_100KB_LIMIT',
+          `The record is ${actualBytes} bytes; the limit is ${MAX_RECORD_BYTES} bytes.`,
+          { actualBytes, maxBytes: MAX_RECORD_BYTES }
+        );
+      }
       const prepared: PreparedSource = {
         sourceType: 'STRUCTURED_PASTE',
         sourceRef: 'paste:' + sha256Hex(sanitizeText(source.rawText)).slice(0, 16),

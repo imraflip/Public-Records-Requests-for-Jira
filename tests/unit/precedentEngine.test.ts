@@ -307,6 +307,32 @@ describe('detectConflicts', () => {
     expect(conflicts[0]?.paragraphId).toBe(big.paragraphs[5]!.id);
   }, 30_000);
 
+  it('keeps fingerprintMemo heap growth bounded across a 5 x 100 KB multi-record bundle', () => {
+    const words = ['river', 'bridge', 'permit', 'council', 'budget', 'steel', 'span', 'audit', 'notice', 'review', 'record', 'clerk'];
+    const records = Array.from({ length: 5 }, (_, idx) =>
+      makeRecord(
+        'PRR-1',
+        `rec-${String(idx + 1).padStart(16, '0')}`,
+        Array.from({ length: 10 }, (__, p) =>
+          Array.from({ length: 28 }, (___, s) =>
+            Array.from({ length: 5 }, (____, j) => words[(idx * 11 + p * 7 + s * 5 + j * 3) % words.length]!).join(' ') + '.'
+          ).join(' ')
+        ).join('\n\n')
+      )
+    );
+    const planted = records[2]!.paragraphs[1]!.text.split(' ').slice(0, 4).join(' ');
+    const foreign = precedentsWithPlant(planted);
+
+    const beforeHeap = process.memoryUsage().heapUsed;
+    const conflicts = detectConflicts({ caseKey: 'PRR-1', records, redactions: [], precedents: foreign, nowIso: NOW, hashKey: HASH_KEY });
+    const afterHeap = process.memoryUsage().heapUsed;
+    const deltaMb = (afterHeap - beforeHeap) / (1024 * 1024);
+
+    expect(conflicts.length).toBeGreaterThan(0);
+    // Must stay comfortably inside Forge's 256 MB runtime memory ceiling.
+    expect(deltaMb).toBeLessThan(128);
+  }, 30_000);
+
   it('reports every occurrence of a repeated phrase, not only the first', () => {
     const phrase = 'sealed bid tabulation';
     const record = makeRecord('PRR-1', 'rec-0000000000000077', [`Intro ${phrase} here.`, `Again ${phrase}!`, `Once more: ${phrase}.`].join('\n\n'));

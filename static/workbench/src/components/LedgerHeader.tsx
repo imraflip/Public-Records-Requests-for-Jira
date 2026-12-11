@@ -26,6 +26,7 @@ export interface LedgerHeaderProps {
   onOpenRovo: () => void;
   onRefreshCase: () => void;
   onFinalizeRelease: () => void;
+  onUntrackCase: () => void;
 }
 
 export function statusLozengeClass(status: CaseStatus): string {
@@ -93,7 +94,8 @@ export function LedgerHeader({
   onResetDemo,
   onOpenRovo,
   onRefreshCase,
-  onFinalizeRelease
+  onFinalizeRelease,
+  onUntrackCase
 }: LedgerHeaderProps): React.ReactElement {
   const activeCase = bundle?.case ?? null;
   const sealed = activeCase ? isSealedStatus(activeCase.status) : false;
@@ -304,6 +306,20 @@ export function LedgerHeader({
                   Return to Reviewing
                 </button>
               )}
+
+              {canEdit && activeCase && !activeCase.isDemo && !sealed ? (
+                <button
+                  type="button"
+                  className="prr-btn prr-btn-sm"
+                  data-testid="untrack-case-btn"
+                  onClick={onUntrackCase}
+                  disabled={busy}
+                  title="Remove local compliance storage for this unsealed case without deleting the Jira issue"
+                >
+                  <PrrIcon name="delete" label="" />
+                  Untrack Case
+                </button>
+              ) : null}
             </div>
           </div>
 

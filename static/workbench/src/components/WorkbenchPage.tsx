@@ -48,6 +48,7 @@ import {
   type SafeRedactionProvenance
 } from './RedactedPreviewPane';
 import { ResetDemoModal, type ResetDemoEntryItem } from './ResetDemoModal';
+import { UntrackCaseModal } from './UntrackCaseModal';
 
 type NarrowTab = 'original' | 'redacted' | 'compliance';
 
@@ -93,6 +94,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
   const [createOpen, setCreateOpen] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [resetDemoOpen, setResetDemoOpen] = useState(false);
+  const [untrackOpen, setUntrackOpen] = useState(false);
   const [finalizeMode, setFinalizeMode] = useState<'finalize' | 'retry' | null>(null);
   const closureSyncedRef = useRef<Set<string>>(new Set());
 
@@ -938,6 +940,36 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
     setBusy(false);
   };
 
+  const handleConfirmUntrackCase = async (confirmIssueKey: string): Promise<void> => {
+    if (!bundle) return;
+    const targetKey = bundle.case.issueKey;
+    setBusy(true);
+    const res = await prrApi.untrackCase({
+      issueKey: targetKey,
+      expectedCaseRevision: bundle.revision,
+      confirmIssueKey
+    });
+    if (!res.ok) {
+      setUntrackOpen(false);
+      if (res.errorCode === 'KVS_REVISION_CONFLICT') {
+        await loadBundle(targetKey);
+        await refreshBootstrapSilent();
+        showFeedback({ tone: 'warning', text: res.message });
+      } else {
+        showFeedback({ tone: 'danger', text: res.message });
+      }
+      setBusy(false);
+      return;
+    }
+    setUntrackOpen(false);
+    await loadWorkspace(null);
+    showFeedback({
+      tone: 'info',
+      text: `Untracked ${res.data.issueKey} from local compliance storage. The Jira issue remains intact.`
+    });
+    setBusy(false);
+  };
+
   const resetDemoEntries = useMemo<ResetDemoEntryItem[]>(() => {
     const entries = bootstrap?.demo.entries ?? [];
     const titleByKey = new Map((bootstrap?.cases ?? []).map((c) => [c.issueKey, c.requestTitle] as const));
@@ -1012,6 +1044,7 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         onOpenRovo={() => void handleOpenRovo()}
         onRefreshCase={() => void handleRefreshCase()}
         onFinalizeRelease={() => setFinalizeMode('finalize')}
+        onUntrackCase={() => setUntrackOpen(true)}
       />
 
       {/* Live Feedback & Status Announcements */}
@@ -1358,6 +1391,17 @@ export function WorkbenchPage({ hostContext }: WorkbenchPageProps): React.ReactE
         onCancel={() => setResetDemoOpen(false)}
         onConfirm={handleConfirmResetDemo}
       />
+
+      {bundle ? (
+        <UntrackCaseModal
+          open={untrackOpen}
+          issueKey={bundle.case.issueKey}
+          requestTitle={bundle.case.requestTitle}
+          busy={busy}
+          onCancel={() => setUntrackOpen(false)}
+          onConfirm={handleConfirmUntrackCase}
+        />
+      ) : null}
     </div>
   );
 }

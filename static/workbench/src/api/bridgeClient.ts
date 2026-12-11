@@ -37,6 +37,7 @@ import type {
   ResolverResult,
   ResponsiveRecord,
   SeedResult,
+  UntrackCaseResult,
   VerifyReceiptResult,
   WorkspaceBootstrap
 } from '../types/contracts';
@@ -546,6 +547,14 @@ export const prrApi = {
 
   resetDemo(): Promise<ResolverResult<ResetResult>> {
     return callResolver<ResetResult>('resetDemo', {});
+  },
+
+  untrackCase(payload: {
+    issueKey: string;
+    expectedCaseRevision: number;
+    confirmIssueKey: string;
+  }): Promise<ResolverResult<UntrackCaseResult>> {
+    return callResolver<UntrackCaseResult>('untrackCase', payload);
   }
 };
 
@@ -2530,6 +2539,70 @@ function handleStandaloneResolver<T>(
       }
       STANDALONE_STATE.demoEntries = [];
       const res: ResetResult = { removedCases, deletedIssues, archivedIssues: 0 };
+      return { ok: true, data: res as T };
+    }
+
+    case 'untrackCase': {
+      if (readSearchParams().get('viewer') === 'true') {
+        return {
+          ok: false,
+          errorCode: 'INSUFFICIENT_PERMISSION',
+          message: 'You do not have the Jira permissions this action needs.'
+        };
+      }
+      const issueKey = String(payload.issueKey ?? '');
+      const expected = Number(payload.expectedCaseRevision ?? 0);
+      const confirmIssueKey = String(payload.confirmIssueKey ?? '').trim();
+      if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(issueKey)) {
+        return { ok: false, errorCode: 'INVALID_PAYLOAD', message: 'Invalid issueKey: malformed.' };
+      }
+      if (!Number.isInteger(expected) || expected < 1) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PAYLOAD',
+          message: 'Invalid expectedCaseRevision: expected a positive integer.'
+        };
+      }
+      if (confirmIssueKey !== issueKey) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PAYLOAD',
+          message: 'Invalid confirmIssueKey: must match the issue key exactly.'
+        };
+      }
+      const data = STANDALONE_STATE.cases.get(issueKey);
+      if (!data) {
+        return {
+          ok: false,
+          errorCode: 'CASE_NOT_FOUND',
+          message: 'No public records case is tracked for this issue.'
+        };
+      }
+      if (STANDALONE_STATE.conflictOncePending || data.case.revision !== expected) {
+        STANDALONE_STATE.conflictOncePending = false;
+        return {
+          ok: false,
+          errorCode: 'KVS_REVISION_CONFLICT',
+          message: REVISION_CONFLICT_MESSAGE
+        };
+      }
+      if (isSealedStatus(data.case.status)) {
+        return {
+          ok: false,
+          errorCode: 'CASE_SEALED',
+          message: 'Sealed cases cannot be untracked because their receipt is a retention record.'
+        };
+      }
+      if (data.case.isDemo) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_PAYLOAD',
+          message: 'Demo cases must be removed with Reset Demo.'
+        };
+      }
+      const deletedKeys = data.records.length * 3 + 3;
+      STANDALONE_STATE.cases.delete(issueKey);
+      const res: UntrackCaseResult = { issueKey, deletedKeys };
       return { ok: true, data: res as T };
     }
 

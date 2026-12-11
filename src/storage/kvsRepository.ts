@@ -27,6 +27,7 @@ import { assertHashKey } from '../domain/normalizer';
 export const KVS_MAX_VALUE_BYTES = 245_760;
 export const KVS_MAX_KEY_LENGTH = 500;
 export const KVS_BATCH_LIMIT = 25;
+export const KVS_BATCH_MAX_BYTES = 3_800_000;
 export const KVS_QUERY_PAGE_LIMIT = 100;
 export const DEFAULT_MAX_PAGES = 100;
 
@@ -214,15 +215,28 @@ export async function batchGetAll<T>(keys: readonly string[]): Promise<Map<strin
 
 /** Later items win for duplicate keys. Every value is size-checked before any write. */
 export async function batchSetAll<T>(items: ReadonlyArray<KeyValue<T>>): Promise<void> {
-  const byKey = new Map<string, T>();
+  const byKey = new Map<string, { value: T; bytes: number }>();
   for (const it of items) {
     assertValidKey(it.key);
     assertValueSize(it.value);
-    byKey.set(it.key, it.value);
+    const bytes = Buffer.byteLength(JSON.stringify({ key: it.key, value: it.value }), 'utf8');
+    byKey.set(it.key, { value: it.value, bytes });
   }
-  const unique = [...byKey.entries()].map(([key, value]) => ({ key, value }));
-  for (const part of chunk(unique, KVS_BATCH_LIMIT)) {
-    if (part.length === 0) continue;
+  const batches: Array<Array<KeyValue<T>>> = [];
+  let current: Array<KeyValue<T>> = [];
+  let currentBytes = 0;
+  for (const [key, entry] of byKey.entries()) {
+    if (current.length > 0 && (current.length >= KVS_BATCH_LIMIT || currentBytes + entry.bytes > KVS_BATCH_MAX_BYTES)) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push({ key, value: entry.value });
+    currentBytes += entry.bytes;
+  }
+  if (current.length > 0) batches.push(current);
+
+  for (const part of batches) {
     const res = await kvs.batchSet(part);
     if (res.failedKeys.length > 0) throw partialFailure(res.failedKeys);
   }
@@ -640,10 +654,14 @@ function compareRecordsByIngestionOrder(a: ResponsiveRecord, b: ResponsiveRecord
 export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBundle; revisions: BundleRevisions } | null> {
   const caseRecord = await kvs.get<PrrCase>(prrKeys.case(issueKey));
   if (caseRecord === undefined) return null;
-  const receipt = (await kvs.get<ReleaseReceipt>(prrKeys.receipt(issueKey))) ?? null;
+  const [rawReceipt, listedRecords] = await Promise.all([
+    kvs.get<ReleaseReceipt>(prrKeys.receipt(issueKey)),
+    listRecords(issueKey)
+  ]);
+  const receipt = rawReceipt ?? null;
 
   const records = new Map<string, ResponsiveRecord>();
-  for (const r of await listRecords(issueKey)) records.set(r.recordId, r);
+  for (const r of listedRecords) records.set(r.recordId, r);
   const missing = caseRecord.records.map((s) => s.recordId).filter((id) => !records.has(id));
   if (missing.length > 0) {
     const fetched = await batchGetAll<ResponsiveRecord>(missing.map((id) => prrKeys.record(issueKey, id)));
@@ -652,9 +670,11 @@ export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBu
   const sortedRecords = [...records.values()].sort(compareRecordsByIngestionOrder);
   const recordIds = sortedRecords.map((r) => r.recordId);
 
-  const findingLists = await batchGetAll<VersionedList<PiiFinding>>(recordIds.map((id) => prrKeys.findings(issueKey, id)));
-  const redactionLists = await batchGetAll<VersionedList<RedactionItem>>(recordIds.map((id) => prrKeys.redactions(issueKey, id)));
-  const conflicts = await getConflicts(issueKey);
+  const [findingLists, redactionLists, conflicts] = await Promise.all([
+    batchGetAll<VersionedList<PiiFinding>>(recordIds.map((id) => prrKeys.findings(issueKey, id))),
+    batchGetAll<VersionedList<RedactionItem>>(recordIds.map((id) => prrKeys.redactions(issueKey, id))),
+    getConflicts(issueKey)
+  ]);
 
   const findings: PiiFinding[] = [];
   const redactions: RedactionItem[] = [];
@@ -679,10 +699,15 @@ export async function loadCaseBundle(issueKey: string): Promise<{ bundle: CaseBu
  * ledger, the receipt, and finally the case. Precedent removal is a separate call.
  */
 export async function deleteCaseCascade(issueKey: string, options: { maxPages?: number } = {}): Promise<{ deletedKeys: number }> {
-  const caseRecord = await kvs.get<PrrCase>(prrKeys.case(issueKey));
+  const [caseRecord, recordEntries, findingEntries, redactionEntries] = await Promise.all([
+    kvs.get<PrrCase>(prrKeys.case(issueKey)),
+    queryAllByPrefix<unknown>(prrKeys.recordPrefix(issueKey), options),
+    queryAllByPrefix<unknown>(prrKeys.findingsPrefix(issueKey), options),
+    queryAllByPrefix<unknown>(prrKeys.redactionsPrefix(issueKey), options)
+  ]);
   const keys = new Set<string>();
-  for (const prefix of [prrKeys.recordPrefix(issueKey), prrKeys.findingsPrefix(issueKey), prrKeys.redactionsPrefix(issueKey)]) {
-    for (const r of await queryAllByPrefix<unknown>(prefix, options)) keys.add(r.key);
+  for (const group of [recordEntries, findingEntries, redactionEntries]) {
+    for (const r of group) keys.add(r.key);
   }
   for (const s of caseRecord?.records ?? []) {
     keys.add(prrKeys.record(issueKey, s.recordId));
@@ -690,8 +715,7 @@ export async function deleteCaseCascade(issueKey: string, options: { maxPages?: 
     keys.add(prrKeys.redactions(issueKey, s.recordId));
   }
   await batchDeleteAll([...keys]);
-  await kvs.delete(prrKeys.conflicts(issueKey));
-  await kvs.delete(prrKeys.receipt(issueKey));
+  await Promise.all([kvs.delete(prrKeys.conflicts(issueKey)), kvs.delete(prrKeys.receipt(issueKey))]);
   await kvs.delete(prrKeys.case(issueKey));
   return { deletedKeys: keys.size + 3 };
 }

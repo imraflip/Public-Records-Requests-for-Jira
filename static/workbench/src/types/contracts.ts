@@ -72,7 +72,7 @@ export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
   {
     code: 'b(4)',
     title: 'Trade Secrets & Commercial/Financial',
-    scope: 'Confidential commercial/financial data, vendor pricing, account/routing numbers',
+    scope: 'Confidential commercial/financial data, vendor pricing, commercial or vendor account/routing numbers (use b(6) for personal financial accounts)',
     defaultPiiTypes: ['ACCOUNT_NUMBER']
   },
   {
@@ -84,7 +84,7 @@ export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
   {
     code: 'b(6)',
     title: 'Personal Privacy',
-    scope: 'Personnel/medical/similar files whose disclosure invades personal privacy',
+    scope: 'Personnel, medical, or personal privacy files — including personal financial account numbers — whose disclosure invades personal privacy',
     defaultPiiTypes: ['SSN', 'PAYMENT_CARD', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
   },
   {
@@ -465,4 +465,9 @@ export interface ReleasePacket {
 export interface CaseClosureSync {
   status: CaseStatus;
   changed: boolean;
+}
+
+export interface UntrackCaseResult {
+  issueKey: string;
+  deletedKeys: number;
 }

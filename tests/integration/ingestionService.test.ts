@@ -77,6 +77,15 @@ describe('structured paste', () => {
     expect(forge.kvsCalls.writes).toEqual([]);
   });
 
+  it('rejects oversized multi-byte UTF-8 paste immediately by byte length before hashing', async () => {
+    const rev = await newCase();
+    forge.kvsCalls.writes = [];
+    // 'é' is 2 UTF-8 bytes: 51,201 chars = 102,402 bytes > 102,400.
+    const res = await run(ingestRecord as Fn, { issueKey: 'PRR-1', expectedCaseRevision: rev, source: paste('é'.repeat(51_201)) });
+    expect(res).toMatchObject({ ok: false, errorCode: 'RECORD_EXCEEDS_100KB_LIMIT', details: { actualBytes: 102_402, maxBytes: 102_400 } });
+    expect(forge.kvsCalls.writes).toEqual([]);
+  });
+
   it('rejects whitespace-only text as EMPTY_RECORD', async () => {
     const rev = await newCase();
     expect(await run(ingestRecord as Fn, { issueKey: 'PRR-1', expectedCaseRevision: rev, source: paste('  \n\n \t ') })).toMatchObject({

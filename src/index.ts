@@ -20,7 +20,8 @@ import {
   signNoResponsiveRecords,
   simulateClosureGate,
   toFailure,
-  transitionCaseStatus
+  transitionCaseStatus,
+  untrackCase
 } from './services/caseService';
 import { ingestRecord, listConfluenceSpaces, rescanPii, searchConfluencePages } from './services/ingestionService';
 import { resetDemo, seedRealisticDemo } from './services/demoSeeder';
@@ -31,37 +32,6 @@ import { finalizeRelease, getReleasePacket, syncCaseClosure, verifyReceiptIntegr
  * trusted runtime and delegates; every resolver answers with the result envelope.
  */
 type ServiceFn = (actor: ActorContext, payload: unknown) => unknown;
-
-const SERVICES: Readonly<Record<string, ServiceFn>> = Object.freeze({
-  ping: () => ping(),
-  getWorkspaceBootstrap,
-  resolveUserDisplayNames,
-  createCase,
-  getCaseBundle,
-  getCaseSummary,
-  ingestRecord,
-  rescanPii,
-  searchConfluencePages,
-  listConfluenceSpaces,
-  resolvePiiFinding,
-  createManualRedaction,
-  decideRedaction,
-  acknowledgeConflict,
-  pauseHold,
-  resumeHold,
-  grantExtension,
-  signNoResponsiveRecords,
-  transitionCaseStatus,
-  simulateClosureGate,
-  listIssueTransitions,
-  executeIssueTransition,
-  seedRealisticDemo,
-  resetDemo,
-  finalizeRelease,
-  verifyReceiptIntegrity,
-  getReleasePacket,
-  syncCaseClosure
-});
 
 interface ResolverRequest {
   payload?: unknown;
@@ -89,6 +59,34 @@ function wrap(fn: ServiceFn) {
 }
 
 const resolver = new Resolver();
-for (const [key, fn] of Object.entries(SERVICES)) resolver.define(key, wrap(fn));
+resolver.define('ping', wrap(() => ping()));
+resolver.define('getWorkspaceBootstrap', wrap(getWorkspaceBootstrap));
+resolver.define('resolveUserDisplayNames', wrap(resolveUserDisplayNames));
+resolver.define('createCase', wrap(createCase));
+resolver.define('getCaseBundle', wrap(getCaseBundle));
+resolver.define('getCaseSummary', wrap(getCaseSummary));
+resolver.define('ingestRecord', wrap(ingestRecord));
+resolver.define('rescanPii', wrap(rescanPii));
+resolver.define('searchConfluencePages', wrap(searchConfluencePages));
+resolver.define('listConfluenceSpaces', wrap(listConfluenceSpaces));
+resolver.define('resolvePiiFinding', wrap(resolvePiiFinding));
+resolver.define('createManualRedaction', wrap(createManualRedaction));
+resolver.define('decideRedaction', wrap(decideRedaction));
+resolver.define('acknowledgeConflict', wrap(acknowledgeConflict));
+resolver.define('pauseHold', wrap(pauseHold));
+resolver.define('resumeHold', wrap(resumeHold));
+resolver.define('grantExtension', wrap(grantExtension));
+resolver.define('signNoResponsiveRecords', wrap(signNoResponsiveRecords));
+resolver.define('transitionCaseStatus', wrap(transitionCaseStatus));
+resolver.define('simulateClosureGate', wrap(simulateClosureGate));
+resolver.define('listIssueTransitions', wrap(listIssueTransitions));
+resolver.define('executeIssueTransition', wrap(executeIssueTransition));
+resolver.define('seedRealisticDemo', wrap(seedRealisticDemo));
+resolver.define('resetDemo', wrap(resetDemo));
+resolver.define('finalizeRelease', wrap(finalizeRelease));
+resolver.define('verifyReceiptIntegrity', wrap(verifyReceiptIntegrity));
+resolver.define('getReleasePacket', wrap(getReleasePacket));
+resolver.define('syncCaseClosure', wrap(syncCaseClosure));
+resolver.define('untrackCase', wrap(untrackCase));
 
 export const handler = resolver.getDefinitions();

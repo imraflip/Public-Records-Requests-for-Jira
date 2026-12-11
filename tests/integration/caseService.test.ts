@@ -28,7 +28,8 @@ import {
   signNoResponsiveRecords,
   simulateClosureGate,
   toFailure,
-  transitionCaseStatus
+  transitionCaseStatus,
+  untrackCase
 } from '../../src/services/caseService';
 import { ingestRecord, rescanPii } from '../../src/services/ingestionService';
 import { assertNoQuoteLeak } from '../../src/domain/exemptions';
@@ -960,5 +961,93 @@ describe('sealed cases and revision claims', () => {
   it('returns CASE_NOT_FOUND for mutations on an untracked issue', async () => {
     forge.addIssue('PRR-8');
     expect(await run(pauseHold as Fn, { issueKey: 'PRR-8', expectedCaseRevision: 1, reason: 'x' })).toMatchObject({ ok: false, errorCode: 'CASE_NOT_FOUND' });
+  });
+});
+
+describe('untrackCase', () => {
+  it('enforces SENSITIVE authz, confirmIssueKey match, revision check, sealed refusal, and demo refusal', async () => {
+    const { rev } = await caseWithRecord();
+    forge.kvsCalls.writes = [];
+
+    // Mismatched confirmIssueKey fails before any Jira or KVS call.
+    forge.httpCalls.length = 0;
+    expect(
+      await run(untrackCase as Fn, { issueKey: KEY, expectedCaseRevision: rev, confirmIssueKey: 'PRR-999' })
+    ).toMatchObject({ ok: false, errorCode: 'INVALID_PAYLOAD' });
+    expect(forge.httpCalls).toEqual([]);
+    expect(forge.kvsCalls.writes).toEqual([]);
+
+    // Browse-only viewer (no EDIT_ISSUES) is rejected with INSUFFICIENT_PERMISSION.
+    forge.site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: false, CREATE_ISSUES: false };
+    expect(
+      await run(untrackCase as Fn, { issueKey: KEY, expectedCaseRevision: rev, confirmIssueKey: KEY })
+    ).toMatchObject({ ok: false, errorCode: 'INSUFFICIENT_PERMISSION' });
+    expect(forge.kvsCalls.writes).toEqual([]);
+    forge.site.permissions = { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ISSUES: true };
+
+    // Stale revision fails with KVS_REVISION_CONFLICT and verbatim reload message.
+    expect(
+      await run(untrackCase as Fn, { issueKey: KEY, expectedCaseRevision: rev + 1, confirmIssueKey: KEY })
+    ).toMatchObject({ ok: false, errorCode: 'KVS_REVISION_CONFLICT', message: RELOAD_MESSAGE });
+    expect(forge.kvsCalls.writes).toEqual([]);
+
+    // Sealed cases (RELEASED and CLOSED) are refused with CASE_SEALED.
+    const stored = forge.store.get(`prr:case:${KEY}`) as Record<string, unknown>;
+    for (const status of ['RELEASED', 'CLOSED'] as const) {
+      forge.store.set(`prr:case:${KEY}`, { ...stored, status });
+      expect(
+        await run(untrackCase as Fn, { issueKey: KEY, expectedCaseRevision: rev, confirmIssueKey: KEY })
+      ).toMatchObject({ ok: false, errorCode: 'CASE_SEALED' });
+    }
+    // Demo cases are refused with INVALID_PAYLOAD directing to Reset Demo.
+    forge.store.set(`prr:case:${KEY}`, { ...stored, status: 'REVIEWING', isDemo: true, demoSeedId: 'demo-bridge-inspection' });
+    expect(
+      await run(untrackCase as Fn, { issueKey: KEY, expectedCaseRevision: rev, confirmIssueKey: KEY })
+    ).toMatchObject({ ok: false, errorCode: 'INVALID_PAYLOAD' });
+    expect(forge.kvsCalls.writes).toEqual([]);
+  });
+
+  it('cascade-deletes KVS keys for an unsealed non-demo case without deleting the Jira issue or other cases/precedents', async () => {
+    await seedForeignPrecedent();
+    const { rev } = await caseWithRecord();
+    await newCase({}, 'PRR-20');
+    const precedentKeysBefore = [...forge.store.keys()].filter((k) => k.slice(0, 'prr:precedent:'.length) === 'prr:precedent:');
+    expect(precedentKeysBefore.length).toBeGreaterThan(0);
+
+    forge.httpCalls.length = 0;
+    const res = data(
+      await run(untrackCase as Fn, { issueKey: KEY, expectedCaseRevision: rev, confirmIssueKey: KEY })
+    );
+    expect(res.issueKey).toBe(KEY);
+    expect(res.deletedKeys).toBeGreaterThanOrEqual(6);
+
+    // Zero Jira DELETE calls and Jira issue stays intact.
+    expect(forge.callsTo('DELETE', /\/rest\/api\/3\/issue\//)).toEqual([]);
+    expect(forge.site.issues.has(KEY)).toBe(true);
+
+    // Untracked case keys are completely removed.
+    const remainingKeys = [...forge.store.keys()];
+    expect(remainingKeys.some((k) => k.includes(`:${KEY}:`) || k === `prr:case:${KEY}` || k === `prr:conflicts:${KEY}`)).toBe(false);
+
+    // Other cases and all indexed precedents remain untouched.
+    expect(forge.store.has('prr:case:PRR-20')).toBe(true);
+    const precedentKeysAfter = [...forge.store.keys()].filter((k) => k.slice(0, 'prr:precedent:'.length) === 'prr:precedent:');
+    expect(precedentKeysAfter.sort()).toEqual(precedentKeysBefore.sort());
+  });
+
+  it('preserves ascending issueNumber ordering in getWorkspaceBootstrap under bounded concurrency (>5 cases)', async () => {
+    for (const key of ['PRR-12', 'PRR-3', 'PRR-1', 'PRR-9', 'PRR-2', 'PRR-7', 'PRR-5']) {
+      await newCase({}, key);
+    }
+    const boot = data(await run(getWorkspaceBootstrap as Fn, {}));
+    expect(boot.cases.map((c: { issueKey: string }) => c.issueKey)).toEqual([
+      'PRR-1',
+      'PRR-2',
+      'PRR-3',
+      'PRR-5',
+      'PRR-7',
+      'PRR-9',
+      'PRR-12'
+    ]);
   });
 });

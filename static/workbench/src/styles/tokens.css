@@ -4,6 +4,55 @@
   color-scheme: light dark;
 }
 
+/* Official ADS Dark Token Fallbacks when data-color-mode="dark" is toggled outside Jira host */
+html[data-color-mode='dark']:not([data-theme]) {
+  color-scheme: dark;
+  --ds-surface-sunken: #161a1d;
+  --ds-surface: #1d2125;
+  --ds-surface-raised: #22272b;
+  --ds-surface-overlay: #282e33;
+  --ds-text: #b6c2cf;
+  --ds-text-subtle: #9fadbc;
+  --ds-text-subtlest: #8c9bab;
+  --ds-text-inverse: #1d2125;
+  --ds-text-selected: #579dff;
+  --ds-text-brand: #579dff;
+  --ds-text-danger: #fd9891;
+  --ds-text-warning: #f5cd47;
+  --ds-text-success: #7ee2b8;
+  --ds-text-discovery: #b8acf6;
+  --ds-text-information: #85b8ff;
+  --ds-border: #a6c5e229;
+  --ds-border-bold: #738496;
+  --ds-border-input: #738496;
+  --ds-border-focused: #85b8ff;
+  --ds-border-selected: #579dff;
+  --ds-border-brand: #579dff;
+  --ds-border-danger: #f15b50;
+  --ds-border-warning: #cf9f02;
+  --ds-border-success: #2abb7f;
+  --ds-border-discovery: #8f7ee7;
+  --ds-border-information: #388bff;
+  --ds-background-input: #22272b;
+  --ds-background-neutral: #a1bdd914;
+  --ds-background-neutral-hovered: #a6c5e229;
+  --ds-background-neutral-subtle-hovered: #a1bdd914;
+  --ds-background-selected: #1c2b41;
+  --ds-background-brand-bold: #579dff;
+  --ds-background-brand-bold-hovered: #85b8ff;
+  --ds-background-danger: #42221f;
+  --ds-background-danger-bold: #f87168;
+  --ds-background-danger-bold-hovered: #fd9891;
+  --ds-background-danger-bold-pressed: #ffd5d2;
+  --ds-background-warning: #332e1b;
+  --ds-background-success: #1c3329;
+  --ds-background-discovery: #2b273f;
+  --ds-background-information: #1c2b41;
+  --ds-blanket: #10121499;
+  --ds-shadow-raised: 0px 0px 0px 1px #00000000, 0px 1px 1px #03040480, 0px 0px 1px #03040480;
+  --ds-shadow-overlay: 0px 0px 0px 1px #39424a, 0px 8px 12px #0304045c, 0px 0px 1px 1px #03040480;
+}
+
 *,
 *::before,
 *::after {
@@ -221,6 +270,10 @@ textarea:focus-visible,
 
 .prr-btn-danger:hover:not(:disabled) {
   background-color: var(--ds-background-danger-bold-hovered, #ae2e24);
+}
+
+.prr-btn-danger:active:not(:disabled) {
+  background-color: var(--ds-background-danger-bold-pressed, #872017);
 }
 
 .prr-btn-subtle {
@@ -1462,5 +1515,12 @@ textarea:focus-visible,
 @media (max-width: 1079px) {
   .prr-verify-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prr-btn,
+  .prr-paragraph-card {
+    transition: none;
   }
 }

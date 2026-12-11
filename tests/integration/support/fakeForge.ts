@@ -104,13 +104,24 @@ const kvs = {
   },
   async batchSet(items: Array<{ key: string; value: unknown }>) {
     validateBatch(items);
+    const totalBytes = Buffer.byteLength(JSON.stringify(items), 'utf8');
+    if (totalBytes > 4 * 1024 * 1024) throw new Error('BATCH_PAYLOAD_TOO_LARGE');
     for (const { key, value } of items) write(key, value);
     return { successfulKeys: items.map(({ key }) => ({ key })), failedKeys: [] };
   },
   async batchDelete(items: Item[]) {
     validateBatch(items);
-    for (const { key } of items) remove(key);
-    return { successfulKeys: items, failedKeys: [] };
+    const successfulKeys: Item[] = [];
+    const failedKeys: Array<{ key: string; error: { code: string; message: string } }> = [];
+    for (const { key } of items) {
+      if (store.has(key)) {
+        remove(key);
+        successfulKeys.push({ key });
+      } else {
+        failedKeys.push({ key, error: { code: 'KEY_NOT_FOUND', message: 'Key not found' } });
+      }
+    }
+    return { successfulKeys, failedKeys };
   },
   async getSecret(key: string) {
     return clone(secrets.get(key));

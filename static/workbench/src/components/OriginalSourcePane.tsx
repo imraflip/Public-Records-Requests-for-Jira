@@ -180,6 +180,11 @@ export function OriginalSourcePane({
     if (readOnly || busy) return;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed) return;
+    const anchorEl =
+      selection.anchorNode instanceof HTMLElement
+        ? selection.anchorNode
+        : selection.anchorNode?.parentElement ?? null;
+    if (anchorEl?.closest('.prr-inline-form')) return;
     const rawSelected = selection.toString();
     if (rawSelected.trim().length < 2) return;
     const trimmedCheck = rawSelected.trim();
@@ -222,6 +227,7 @@ export function OriginalSourcePane({
   const submitManualRedaction = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
     if (!manualDraft) return;
+    window.getSelection()?.removeAllRanges();
     const ok = await onCreateManualRedaction({
       paragraphId: manualDraft.paragraphId,
       exactQuote: manualDraft.exactQuote,
@@ -230,8 +236,8 @@ export function OriginalSourcePane({
       rationale: manualDraft.rationale
     });
     if (ok) {
-      setManualDraft(null);
       window.getSelection()?.removeAllRanges();
+      setManualDraft(null);
     }
   };
 
@@ -368,6 +374,19 @@ export function OriginalSourcePane({
                     manualDraft.exactQuote
                   ])
                 : { leaked: false };
+              const manualTrimmedLen = hasManualHere ? manualDraft.rationale.trim().length : 0;
+              const manualDisabledReason =
+                !hasManualHere || busy
+                  ? null
+                  : manualDraft.exactQuote.trim().length === 0
+                    ? 'Enter or select an exact quote from the paragraph.'
+                    : manualTrimmedLen < MIN_RATIONALE_LENGTH
+                      ? `Add at least ${MIN_RATIONALE_LENGTH - manualTrimmedLen} more ${
+                          MIN_RATIONALE_LENGTH - manualTrimmedLen === 1 ? 'character' : 'characters'
+                        } to the legal harm rationale.`
+                      : manualLeak.leaked
+                        ? 'Remove the redacted text or its digits from the rationale before upholding.'
+                        : null;
 
               const showNonVerbatimHere = nonVerbatimFeedback?.paragraphId === paragraph.id;
 
@@ -620,7 +639,12 @@ export function OriginalSourcePane({
 
                   {/* Manual Quote Redaction Form (Selection or Button Triggered) */}
                   {hasManualHere ? (
-                    <form className="prr-inline-form" onSubmit={submitManualRedaction}>
+                    <form
+                      className="prr-inline-form"
+                      data-testid="manual-redaction-form"
+                      onSubmit={submitManualRedaction}
+                      onMouseUp={(e) => e.stopPropagation()}
+                    >
                       <div className="prr-item-row-head">
                         <strong>
                           Redact Exact Quote in {paragraph.id}
@@ -770,7 +794,7 @@ export function OriginalSourcePane({
                           disabled={
                             busy ||
                             manualDraft.exactQuote.trim().length === 0 ||
-                            manualDraft.rationale.trim().length < MIN_RATIONALE_LENGTH ||
+                            manualTrimmedLen < MIN_RATIONALE_LENGTH ||
                             manualLeak.leaked
                           }
                         >
@@ -785,6 +809,14 @@ export function OriginalSourcePane({
                           Cancel
                         </button>
                       </div>
+                      {manualDisabledReason ? (
+                        <span
+                          className="prr-field-hint"
+                          data-testid="manual-redaction-disabled-hint"
+                        >
+                          {manualDisabledReason}
+                        </span>
+                      ) : null}
                     </form>
                   ) : null}
 

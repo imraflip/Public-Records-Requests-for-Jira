@@ -46,7 +46,8 @@ const EXPECTED_KEYS = [
   'finalizeRelease',
   'verifyReceiptIntegrity',
   'getReleasePacket',
-  'syncCaseClosure'
+  'syncCaseClosure',
+  'untrackCase'
 ];
 
 type Envelope = { ok: true; data: any } | { ok: false; errorCode: string; message: string; details?: Record<string, unknown> };
@@ -69,7 +70,7 @@ describe('resolver registration', () => {
   it('registers exactly the expected keys', () => {
     expect([...registry.keys].sort()).toEqual([...EXPECTED_KEYS].sort());
     expect(new Set(registry.keys).size).toBe(registry.keys.length);
-    expect(registry.keys).toHaveLength(28);
+    expect(registry.keys).toHaveLength(29);
   });
 
   it('answers ping inside the envelope', async () => {
@@ -124,7 +125,9 @@ describe('envelope', () => {
       ['finalizeRelease', { issueKey: 'PRR-1', expectedCaseRevision: 0, delivery: { channel: 'JIRA_COMMENT' } }],
       ['verifyReceiptIntegrity', { issueKey: 'prr-1' }],
       ['getReleasePacket', {}],
-      ['syncCaseClosure', { issueKey: 7 }]
+      ['syncCaseClosure', { issueKey: 7 }],
+      ['untrackCase', { issueKey: 'PRR-1', expectedCaseRevision: 1, confirmIssueKey: 'PRR-2' }],
+      ['untrackCase', { issueKey: 'PRR-1', expectedCaseRevision: 0, confirmIssueKey: 'PRR-1' }]
     ];
     for (const [key, payload] of cases) {
       forge.httpCalls.length = 0;

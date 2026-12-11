@@ -34,6 +34,7 @@ import { acknowledgeConflict as acknowledgeConflictEntry, detectConflicts, merge
 import { reconcileCoveredSpan, reopenUncoveredSpan, verifyVerbatimQuote } from '../domain/redactionEngine';
 import {
   type BundleRevisions,
+  deleteCaseCascade,
   getCase,
   getDemoIndex,
   getOrCreateHashKey,
@@ -438,19 +439,21 @@ export interface CaseChanges {
   conflicts?: PrecedentConflict[];
 }
 
-/** Claims the case revision first, then writes each changed list against the revisions loaded with it. */
+/** Claims the case revision first, then writes each changed list concurrently against the revisions loaded with it. */
 export async function commitChanges(loaded: LoadedCase, changes: CaseChanges): Promise<void> {
   const issueKey = loaded.bundle.case.issueKey;
   await putCase(changes.nextCase, loaded.revisions.case);
+  const writes: Array<Promise<unknown>> = [];
   for (const [recordId, items] of changes.findings ?? new Map<string, PiiFinding[]>()) {
-    await putFindings(issueKey, recordId, items, loaded.revisions.findings[recordId] ?? 0);
+    writes.push(putFindings(issueKey, recordId, items, loaded.revisions.findings[recordId] ?? 0));
   }
   for (const [recordId, items] of changes.redactions ?? new Map<string, RedactionItem[]>()) {
-    await putRedactions(issueKey, recordId, items, loaded.revisions.redactions[recordId] ?? 0);
+    writes.push(putRedactions(issueKey, recordId, items, loaded.revisions.redactions[recordId] ?? 0));
   }
   if (changes.conflicts !== undefined) {
-    await putConflicts(issueKey, changes.conflicts, loaded.revisions.conflicts);
+    writes.push(putConflicts(issueKey, changes.conflicts, loaded.revisions.conflicts));
   }
+  if (writes.length > 0) await Promise.all(writes);
 }
 
 /** Recomputes the conflict ledger; `changed` is false when the stored ledger is already identical. */
@@ -544,6 +547,7 @@ async function conflictsAfter(
   actor: ActorContext,
   redactions: readonly RedactionItem[]
 ): Promise<PrecedentConflict[] | undefined> {
+  if (ctx.bundle.records.length === 0) return undefined;
   const { ledger, changed } = recomputeConflicts({
     issueKey: ctx.bundle.case.issueKey,
     records: ctx.bundle.records,
@@ -753,10 +757,31 @@ export interface WorkspaceBootstrap {
   demo: { seeded: boolean; entries: Array<{ demoSeedId: string; issueKey: string }> };
 }
 
+const BOOTSTRAP_BUNDLE_CONCURRENCY = 5;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      results[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): Promise<WorkspaceBootstrap> {
   payloadObject(raw ?? {});
   const projectKey = actor.projectKey;
-  const cases: CaseSummaryView[] = [];
   let canEdit = false;
   let canCreate = false;
   if (projectKey !== null) {
@@ -765,26 +790,36 @@ export async function getWorkspaceBootstrap(actor: ActorContext, raw: unknown): 
     if (perms[PERMISSION_BROWSE] !== true) throw denied();
     canEdit = perms[PERMISSION_EDIT] === true;
     canCreate = perms[PERMISSION_CREATE] === true;
+  }
+
+  const loadTrackedCases = async (): Promise<CaseSummaryView[]> => {
+    if (projectKey === null) return [];
     const prefix = `${projectKey}-`;
     const tracked = (await listCases())
       .filter((c) => c.issueKey.slice(0, prefix.length) === prefix)
       .sort((a, b) => issueNumber(a.issueKey) - issueNumber(b.issueKey) || (a.issueKey < b.issueKey ? -1 : a.issueKey > b.issueKey ? 1 : 0));
-    if (tracked.length > 0) {
-      const hashKey = await getOrCreateHashKey();
-      for (const c of tracked) {
-        const loaded = await loadCaseBundle(c.issueKey);
-        if (loaded !== null) cases.push(buildSummaryView(loaded.bundle, hashKey, actor.nowIso, canEdit));
-      }
+    if (tracked.length === 0) return [];
+    const hashKey = await getOrCreateHashKey();
+    const bundles = await mapWithConcurrency(tracked, BOOTSTRAP_BUNDLE_CONCURRENCY, (c) => loadCaseBundle(c.issueKey));
+    const views: CaseSummaryView[] = [];
+    for (const loaded of bundles) {
+      if (loaded !== null) views.push(buildSummaryView(loaded.bundle, hashKey, actor.nowIso, canEdit));
     }
-  }
-  const index = await getDemoIndex();
+    return views;
+  };
+
+  const [cases, index, profile, confluence] = await Promise.all([
+    loadTrackedCases(),
+    getDemoIndex(),
+    getMyProfile(),
+    detectConfluenceAvailability()
+  ]);
   const entries = index?.entries ?? [];
-  const profile = await getMyProfile();
   return {
     projectKey,
     currentUser: { accountId: actor.accountId, displayName: profile.displayName, timeZone: profile.timeZone },
     permissions: { canEdit, canCreate },
-    confluence: await detectConfluenceAvailability(),
+    confluence,
     cases,
     demo: { seeded: entries.length > 0, entries }
   };
@@ -1318,4 +1353,35 @@ export async function syncReleasedClosure(issueKey: string, nowIso: string): Pro
     }
   }
   return { status: current.status, changed: false };
+}
+
+export interface UntrackCaseResult {
+  issueKey: string;
+  deletedKeys: number;
+}
+
+/**
+ * Removes all local compliance storage keys for a non-demo, unsealed PRR case.
+ * Never deletes or alters the underlying Jira issue and never removes precedents
+ * indexed by other sealed cases.
+ */
+export async function untrackCase(_actor: ActorContext, raw: unknown): Promise<UntrackCaseResult> {
+  const p = payloadObject(raw);
+  const issueKey = issueKeyField(p);
+  const expected = revisionField(p);
+  const confirmIssueKey = stringField(p, 'confirmIssueKey', { max: 64 });
+  if (confirmIssueKey !== issueKey) {
+    throw invalidPayload('confirmIssueKey', 'must match the issue key exactly');
+  }
+
+  await authorizeIssue(issueKey, 'SENSITIVE');
+  const loaded = await loadForMutation(issueKey, expected);
+  if (isSealedStatus(loaded.bundle.case.status)) {
+    throw new ServiceError('CASE_SEALED', 'Sealed cases cannot be untracked because their receipt is a retention record.');
+  }
+  if (loaded.bundle.case.isDemo) {
+    throw new ServiceError('INVALID_PAYLOAD', 'Demo cases must be removed with Reset Demo.');
+  }
+  const { deletedKeys } = await deleteCaseCascade(issueKey);
+  return { issueKey, deletedKeys };
 }

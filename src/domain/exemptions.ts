@@ -48,7 +48,7 @@ export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
   def(
     'b(4)',
     'Trade Secrets & Commercial/Financial',
-    'Confidential commercial/financial data, vendor pricing, account/routing numbers',
+    'Confidential commercial/financial data, vendor pricing, commercial or vendor account/routing numbers (use b(6) for personal financial accounts)',
     ['ACCOUNT_NUMBER']
   ),
   def(
@@ -60,7 +60,7 @@ export const EXEMPTION_CATALOG: readonly ExemptionDefinition[] = Object.freeze([
   def(
     'b(6)',
     'Personal Privacy',
-    'Personnel/medical/similar files whose disclosure invades personal privacy',
+    'Personnel, medical, or personal privacy files — including personal financial account numbers — whose disclosure invades personal privacy',
     ['SSN', 'PAYMENT_CARD', 'EMAIL', 'PHONE', 'STREET_ADDRESS']
   ),
   def(

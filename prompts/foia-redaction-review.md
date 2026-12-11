@@ -52,7 +52,8 @@ Use only codes returned in `validExemptionCodes` (matching 5 U.S.C. § 552(b) an
      - On `INVALID_EXEMPTION_CODE`, choose a valid code from `validExemptionCodes` and retry.
      - On `RATIONALE_CONTAINS_QUOTE`, rewrite `rationale` using category-level harm phrasing with no quoted terms or digits and retry.
      - On `alreadyUpheld: true`, note that the span is already covered by an officer-upheld redaction and continue.
-   - After submitting proposals, remind the officer to click **Refresh Case** in the Public Records Workbench to review each `PENDING` proposal using **Uphold**, **Edit Code**, or **Reject**.
+   - **Submission Reporting**: Report a redaction proposal as submitted only after receiving an `ok: true` result from `prr-propose-redaction`. If the action has not returned `ok: true` (for example, while awaiting officer confirmation or after an error), state clearly that the proposal has not yet been submitted and is awaiting officer confirmation.
+   - After receiving `ok: true` results for submitted proposals, remind the officer to click **Refresh Case** in the Public Records Workbench to review each `PENDING` proposal using **Uphold**, **Edit Code**, or **Reject**.
 
 5. **Draft Non-Binding Determination (`prr-draft-requester-response`)**
    - Call `prr-draft-requester-response` with `{ issueKey }` when asked for a determination letter or Vaughn exemption summary.

@@ -451,11 +451,13 @@ export async function seedRealisticDemo(actor: ActorContext, raw: unknown): Prom
     issueTypeId: async () => (issueTypeId ??= (await resolveIssueTypeId(projectKey)).id)
   };
 
-  // Plan and authorize every scenario before the first write, so a refusal changes nothing.
-  const steps: Array<{ seedId: DemoSeedId; step: SeedStep }> = [];
-  for (const seedId of DEMO_SEED_IDS) {
-    steps.push({ seedId, step: await planSeedStep(index.entries.find((e) => e.demoSeedId === seedId), seedId) });
-  }
+  // Plan and authorize every scenario concurrently before the first write, so a refusal changes nothing.
+  const steps = await Promise.all(
+    DEMO_SEED_IDS.map(async (seedId) => ({
+      seedId,
+      step: await planSeedStep(index.entries.find((e) => e.demoSeedId === seedId), seedId)
+    }))
+  );
 
   let created = 0;
   let reused = 0;
@@ -504,23 +506,25 @@ export async function resetDemo(actor: ActorContext, raw: unknown): Promise<Rese
   const result: ResetResult = { removedCases: 0, deletedIssues: 0, archivedIssues: 0 };
   if (index === null) return result;
 
-  // Authorize every entry before changing anything. An unreadable issue is skipped only once
+  // Authorize every entry concurrently before changing anything. An unreadable issue is skipped only once
   // confirmIssueDeleted proves it is really gone; otherwise the whole reset is refused.
-  const reachable = new Set<string>();
-  for (const entry of index.entries) {
-    let perms: Record<string, boolean>;
-    try {
-      perms = await getMyPermissions({ issueKey: entry.issueKey }, [PERMISSION_BROWSE, PERMISSION_EDIT]);
-    } catch (err) {
-      if (!(err instanceof IntegrationError && err.code === 'ISSUE_NOT_ACCESSIBLE')) throw err;
-      await confirmIssueDeleted(entry.issueKey);
-      continue;
-    }
-    if (perms[PERMISSION_BROWSE] !== true || perms[PERMISSION_EDIT] !== true) {
-      throw demoDenied();
-    }
-    reachable.add(entry.issueKey);
-  }
+  const checkedKeys = await Promise.all(
+    index.entries.map(async (entry) => {
+      let perms: Record<string, boolean>;
+      try {
+        perms = await getMyPermissions({ issueKey: entry.issueKey }, [PERMISSION_BROWSE, PERMISSION_EDIT]);
+      } catch (err) {
+        if (!(err instanceof IntegrationError && err.code === 'ISSUE_NOT_ACCESSIBLE')) throw err;
+        await confirmIssueDeleted(entry.issueKey);
+        return null;
+      }
+      if (perms[PERMISSION_BROWSE] !== true || perms[PERMISSION_EDIT] !== true) {
+        throw demoDenied();
+      }
+      return entry.issueKey;
+    })
+  );
+  const reachable = new Set(checkedKeys.filter((key): key is string => key !== null));
 
   for (const entry of index.entries) {
     const purged = await purgeDemoCase(entry.issueKey, entry.demoSeedId);

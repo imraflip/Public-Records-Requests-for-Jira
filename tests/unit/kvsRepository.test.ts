@@ -8,7 +8,7 @@ const fake = vi.hoisted(() => {
   type Item = { key: string };
   const store = new Map<string, unknown>();
   const secrets = new Map<string, unknown>();
-  const calls = { set: [] as string[], getMany: 0, batchGet: 0, batchSet: 0, batchDelete: 0, setSecret: 0, transact: 0 };
+  const calls = { set: [] as string[], delete: [] as string[], getMany: 0, batchGet: 0, batchSet: 0, batchSetSizes: [] as number[], batchDelete: 0, setSecret: 0, transact: 0 };
   const faults = {
     batchFailKeys: new Set<string>(),
     missingAsNotFound: false,
@@ -68,6 +68,7 @@ const fake = vi.hoisted(() => {
       store.set(key, clone(value));
     },
     async delete(key: string) {
+      calls.delete.push(key);
       store.delete(key);
     },
     query,
@@ -86,6 +87,9 @@ const fake = vi.hoisted(() => {
     async batchSet(items: Array<{ key: string; value: unknown }>) {
       calls.batchSet += 1;
       validateBatch(items);
+      const totalBytes = Buffer.byteLength(JSON.stringify(items), 'utf8');
+      if (totalBytes > 4 * 1024 * 1024) throw new Error('BATCH_PAYLOAD_TOO_LARGE');
+      calls.batchSetSizes.push(totalBytes);
       const successfulKeys: Item[] = [];
       const failedKeys: Array<ReturnType<typeof failure>> = [];
       for (const { key, value } of items) {
@@ -154,9 +158,11 @@ const fake = vi.hoisted(() => {
     store.clear();
     secrets.clear();
     calls.set = [];
+    calls.delete = [];
     calls.getMany = 0;
     calls.batchGet = 0;
     calls.batchSet = 0;
+    calls.batchSetSizes = [];
     calls.batchDelete = 0;
     calls.setSecret = 0;
     calls.transact = 0;
@@ -177,6 +183,7 @@ import { normalizeRecord } from '../../src/domain/normalizer';
 import { scanRecord } from '../../src/domain/piiRadar';
 import { DomainError, type PrecedentEntry, type PrrCase, type RedactionItem, type ReleaseReceipt, type ResponsiveRecord } from '../../src/domain/types';
 import {
+  KVS_BATCH_MAX_BYTES,
   KVS_MAX_VALUE_BYTES,
   appendPrecedents,
   assertValidKey,
@@ -737,6 +744,23 @@ describe('deleteCaseCascade', () => {
     const remaining = [...fake.store.keys()];
     expect(remaining.some((k) => k.includes(':PRR-1:') || k === 'prr:case:PRR-1')).toBe(false);
     expect(remaining).toEqual(expect.arrayContaining(['prr:case:PRR-12', 'prr:record:PRR-12:rec-c', 'prr:conflicts:PRR-12']));
+    // Case key must always be deleted strictly after conflicts and receipt.
+    expect(fake.calls.delete[fake.calls.delete.length - 1]).toBe('prr:case:PRR-1');
+  });
+
+  it('splits batchSetAll by the 4 MB payload ceiling even when item count is <= 25', async () => {
+    // 22 items x ~220 KB = ~4.84 MB, under the 25-key limit but above the 3.8 MB / 4 MB payload ceiling.
+    const payload = 'x'.repeat(220_000);
+    const items = Array.from({ length: 22 }, (_, i) => ({ key: `prr:case:BIG-${i + 1}`, value: { payload } }));
+    await batchSetAll(items);
+    expect(fake.calls.batchSet).toBeGreaterThanOrEqual(2);
+    for (const bytes of fake.calls.batchSetSizes) {
+      expect(bytes).toBeLessThanOrEqual(KVS_BATCH_MAX_BYTES + 128);
+      expect(bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    }
+    for (let i = 1; i <= 22; i += 1) {
+      expect(fake.store.has(`prr:case:BIG-${i}`)).toBe(true);
+    }
   });
 });
 
